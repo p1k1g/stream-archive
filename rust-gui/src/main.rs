@@ -129,6 +129,7 @@ fn open_or_activate_main_window(
     if let Some(handle) = *active_window.borrow() {
         if handle
             .update(cx, |_, window, _| {
+                desktop::bring_window_to_foreground(window);
                 window.activate_window();
             })
             .is_ok()
@@ -169,6 +170,10 @@ fn open_or_activate_main_window(
         cx.new(|cx| ui::MainView::new(controller_for_view, window, cx))
     }) {
         Ok((handle, _view)) => {
+            let _ = handle.update(cx, |_, window, _| {
+                desktop::bring_window_to_foreground(window);
+                window.activate_window();
+            });
             *active_window.borrow_mut() = Some(handle);
             controller.update(cx, |c, cx| {
                 c.mark_initial_window_opened();
@@ -186,38 +191,73 @@ fn main() {
     if stream_archive_server::release_tooling::handle_native_cli_args() {
         return;
     }
+    #[cfg(windows)]
+    let tray_window_title = {
+        let db_path = desktop::resolve_instance_database_path();
+        let title = desktop::single_instance_window_title(db_path.as_deref());
+        if db_path.is_some() && desktop::windows_tray::try_activate_existing_instance(&title) {
+            return;
+        }
+        title
+    };
     install_panic_log_hook();
 
     gpui_kit::application()
         .with_assets(gpui_kit::assets::Assets)
         .with_quit_mode(QuitMode::Explicit)
-        .run(|cx| {
+        .run(move |cx| {
             gpui_kit::init(cx);
             theme::configure_theme(cx);
 
             let controller = cx.new(|_| AppController::start());
-            controller.update(cx, |c, _| {
-                c.wait_initial_snapshot(Duration::from_millis(500));
-            });
             let active_window: Rc<RefCell<Option<AnyWindowHandle>>> = Rc::new(RefCell::new(None));
 
             #[cfg(windows)]
-            let tray = Rc::new(RefCell::new(match desktop::windows_tray::TrayHost::new() {
-                Ok(host) => Some(host),
-                Err(err) => {
-                    append_gui_crash_log(&format!("TrayHost::new failed: {err}"));
+            let tray = {
+                let mut report_init_issue = |crash_entry: String, log_entry: String, err: &str| {
+                    append_gui_crash_log(&crash_entry);
                     controller.update(cx, |c, cx| {
+                        c.log_desktop_event(log_entry);
                         c.state.desktop_recovery_message = format!(
-                            "Windows 트레이 아이콘을 초기화하지 못했습니다 ({err}). 창을 열어 둔 상태로 사용하세요."
+                            "{} ({err}). 창을 열어 둔 상태로 사용하세요.",
+                            desktop::TRAY_INIT_MESSAGE_PREFIX
                         );
                         cx.notify();
                     });
-                    None
-                }
-            }));
+                };
+                Rc::new(RefCell::new(
+                    match desktop::windows_tray::TrayHost::new(&tray_window_title) {
+                        Ok(host) => {
+                            if let Some(err) = host.initial_tray_error() {
+                                report_init_issue(
+                                    format!("TrayHost initial register deferred: {err}"),
+                                    format!("[TRAY:WARN] {err}"),
+                                    err,
+                                );
+                            }
+                            Some(host)
+                        }
+                        Err(err) => {
+                            report_init_issue(
+                                format!("TrayHost::new failed: {err}"),
+                                format!("[TRAY:ERR] TrayHost::new failed: {err}"),
+                                &err,
+                            );
+                            None
+                        }
+                    },
+                ))
+            };
+
+            controller.update(cx, |c, _| {
+                c.wait_initial_snapshot(Duration::from_millis(500));
+            });
 
             #[cfg(windows)]
-            let has_tray = tray.borrow().is_some();
+            let has_tray = tray
+                .borrow()
+                .as_ref()
+                .is_some_and(|t| t.is_tray_available());
             #[cfg(not(windows))]
             let has_tray = false;
 
@@ -265,11 +305,7 @@ fn main() {
                                 if changed || !signals.is_empty() {
                                     cx.notify();
                                 }
-                                (
-                                    signals,
-                                    c.is_window_visible(),
-                                    c.state.desktop_exit_pending,
-                                )
+                                (signals, c.is_window_visible(), c.state.desktop_exit_pending)
                             });
 
                         if !initial_window_decided {
@@ -296,7 +332,10 @@ fn main() {
                             match signal {
                                 DesktopSignal::HideToTray => {
                                     #[cfg(windows)]
-                                    let has_tray = tray_loop.borrow().is_some();
+                                    let has_tray = tray_loop
+                                        .borrow()
+                                        .as_ref()
+                                        .is_some_and(|t| t.is_tray_available());
                                     #[cfg(not(windows))]
                                     let has_tray = false;
 
@@ -314,7 +353,8 @@ fn main() {
                                         });
                                     } else {
                                         controller_loop.update(cx, |c, cx| {
-                                            c.state.desktop_recovery_message = "트레이 아이콘이 없어 창을 숨길 수 없습니다. 설정에서 창 닫기 동작을 변경하거나 창을 열어 두세요.".into();
+                                            c.state.desktop_recovery_message =
+                                                desktop::TRAY_HIDE_UNAVAILABLE_MESSAGE.into();
                                             cx.notify();
                                         });
                                     }
@@ -366,7 +406,8 @@ fn main() {
                                 DesktopSignal::DownloadNotice {
                                     completed: _c,
                                     failed: _f,
-                                } => {
+                                } =>
+                                {
                                     #[cfg(windows)]
                                     if let Some(t) = tray_loop.borrow().as_ref() {
                                         t.enqueue_notice(_c, _f);
@@ -376,7 +417,8 @@ fn main() {
                                     title: _title,
                                     body: _body,
                                     warning: _warning,
-                                } => {
+                                } =>
+                                {
                                     #[cfg(windows)]
                                     if let Some(t) = tray_loop.borrow().as_ref() {
                                         t.show_alert(&_title, &_body, _warning);
@@ -393,73 +435,104 @@ fn main() {
 
                         #[cfg(windows)]
                         {
-                            let (events, force_restore) = if let Some(t) = tray_loop.borrow().as_ref() {
-                                t.poll(visible)
-                            } else {
-                                (Vec::new(), false)
-                            };
-                            for ev in events {
-                                match ev {
-                                    desktop::windows_tray::TrayEvent::Open => {
-                                        initial_window_decided = true;
-                                        open_or_activate_main_window(&controller_loop, &window_loop, cx);
-                                    }
-                                    desktop::windows_tray::TrayEvent::ToggleWatcher => {
-                                        controller_loop.update(cx, |c, cx| {
-                                            if c.state.live_running {
-                                                c.live_stop();
-                                            } else {
-                                                c.live_start();
-                                            }
-                                            cx.notify();
-                                        });
-                                    }
-                                    desktop::windows_tray::TrayEvent::History => {
-                                        initial_window_decided = true;
-                                        open_or_activate_main_window(&controller_loop, &window_loop, cx);
-                                        controller_loop.update(cx, |c, cx| {
-                                            c.select_page(Page::History);
-                                            c.refresh_history();
-                                            cx.notify();
-                                        });
-                                    }
-                                    desktop::windows_tray::TrayEvent::Live => {
-                                        initial_window_decided = true;
-                                        open_or_activate_main_window(&controller_loop, &window_loop, cx);
-                                        controller_loop.update(cx, |c, cx| {
-                                            c.select_page(Page::Live);
-                                            cx.notify();
-                                        });
-                                    }
-                                    desktop::windows_tray::TrayEvent::Exit => {
-                                        persist_current_window_bounds(
-                                            &controller_loop,
-                                            &window_loop,
-                                            cx,
-                                        );
-                                        controller_loop.update(cx, |c, cx| {
-                                            c.begin_exit_check();
-                                            cx.notify();
-                                        });
-                                    }
-                                    desktop::windows_tray::TrayEvent::ShellRestart
-                                    | desktop::windows_tray::TrayEvent::NoticeClosed => {}
+                            let poll_outcome = tray_loop.borrow().as_ref().map(|t| t.poll(visible));
+                            if let Some(outcome) = poll_outcome {
+                                if let Some(log_line) = outcome.diagnostic_log {
+                                    controller_loop.update(cx, |c, _| {
+                                        c.log_desktop_event(log_line);
+                                    });
                                 }
-                            }
-                            if force_restore {
-                                open_or_activate_main_window(&controller_loop, &window_loop, cx);
-                                controller_loop.update(cx, |c, cx| {
-                                    c.state.desktop_recovery_message =
-                                        "Windows 트레이를 복구하지 못해 창을 다시 표시했습니다."
-                                            .into();
-                                    cx.notify();
-                                });
+                                for ev in outcome.events {
+                                    match ev {
+                                        desktop::windows_tray::TrayEvent::Open => {
+                                            initial_window_decided = true;
+                                            open_or_activate_main_window(
+                                                &controller_loop,
+                                                &window_loop,
+                                                cx,
+                                            );
+                                        }
+                                        desktop::windows_tray::TrayEvent::ToggleWatcher => {
+                                            controller_loop.update(cx, |c, cx| {
+                                                if c.state.live_running {
+                                                    c.live_stop();
+                                                } else {
+                                                    c.live_start();
+                                                }
+                                                cx.notify();
+                                            });
+                                        }
+                                        desktop::windows_tray::TrayEvent::History => {
+                                            initial_window_decided = true;
+                                            open_or_activate_main_window(
+                                                &controller_loop,
+                                                &window_loop,
+                                                cx,
+                                            );
+                                            controller_loop.update(cx, |c, cx| {
+                                                c.select_page(Page::History);
+                                                c.refresh_history();
+                                                cx.notify();
+                                            });
+                                        }
+                                        desktop::windows_tray::TrayEvent::Live => {
+                                            initial_window_decided = true;
+                                            open_or_activate_main_window(
+                                                &controller_loop,
+                                                &window_loop,
+                                                cx,
+                                            );
+                                            controller_loop.update(cx, |c, cx| {
+                                                c.select_page(Page::Live);
+                                                cx.notify();
+                                            });
+                                        }
+                                        desktop::windows_tray::TrayEvent::Exit => {
+                                            persist_current_window_bounds(
+                                                &controller_loop,
+                                                &window_loop,
+                                                cx,
+                                            );
+                                            controller_loop.update(cx, |c, cx| {
+                                                c.begin_exit_check();
+                                                cx.notify();
+                                            });
+                                        }
+                                        desktop::windows_tray::TrayEvent::ShellRestart
+                                        | desktop::windows_tray::TrayEvent::NoticeClosed => {}
+                                    }
+                                }
+                                if outcome.tray_healthy {
+                                    controller_loop.update(cx, |c, cx| {
+                                        if desktop::clear_tray_recovery_message(
+                                            &mut c.state.desktop_recovery_message,
+                                        ) {
+                                            cx.notify();
+                                        }
+                                    });
+                                }
+                                if outcome.force_restore {
+                                    initial_window_decided = true;
+                                    open_or_activate_main_window(
+                                        &controller_loop,
+                                        &window_loop,
+                                        cx,
+                                    );
+                                    controller_loop.update(cx, |c, cx| {
+                                        c.state.desktop_recovery_message =
+                                            desktop::TRAY_RECOVERY_MESSAGE.into();
+                                        cx.notify();
+                                    });
+                                }
                             }
                         }
                         #[cfg(not(windows))]
                         let _ = visible;
 
-                        if visible && !exit_pending && last_bounds_poll.elapsed() >= Duration::from_secs(2) {
+                        if visible
+                            && !exit_pending
+                            && last_bounds_poll.elapsed() >= Duration::from_secs(2)
+                        {
                             last_bounds_poll = Instant::now();
                             persist_current_window_bounds(&controller_loop, &window_loop, cx);
                         }

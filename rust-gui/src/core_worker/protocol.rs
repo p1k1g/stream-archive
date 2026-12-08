@@ -138,6 +138,8 @@ pub enum Request {
     },
     SetWindowsStartup(bool),
     SaveWindowBounds(String),
+    #[cfg(any(windows, test))]
+    DesktopLog(String),
 }
 
 pub enum Response {

@@ -1,7 +1,7 @@
 //! A hidden top-level window receives TaskbarCreated broadcasts. Message-only
 //! windows do not. Wndproc only forwards presentation events, never core commands.
 use crate::{
-    desktop::TrayRecovery,
+    desktop::{TrayEnsureOutcome, TrayRecovery},
     notifications::{NoticeQueue, Summary},
 };
 use std::{
@@ -11,7 +11,10 @@ use std::{
 };
 use windows::{
     Win32::{
-        Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM},
+        Foundation::{
+            ERROR_SUCCESS, ERROR_TIMEOUT, GetLastError, HWND, LPARAM, LRESULT, POINT, SetLastError,
+            WPARAM,
+        },
         System::LibraryLoader::GetModuleHandleW,
         UI::{
             Shell::{
@@ -25,10 +28,60 @@ use windows::{
     core::{HSTRING, PCWSTR, w},
 };
 
+const TRAY_WINDOW_CLASS: PCWSTR = w!("StreamArchiveTrayWindow");
 const CALLBACK: u32 = WM_APP + 24;
+const ACTIVATE_INSTANCE: u32 = WM_APP + 25;
+const ACTIVATE_ACK: isize = 0x5341;
+const PERIODIC_ENSURE_INTERVAL: Duration = Duration::from_secs(15);
+const TRAY_DIAGNOSTIC_LOG_COOLDOWN: Duration = Duration::from_secs(60);
 const OPEN: usize = 1;
 const EXIT: usize = 2;
 const TOGGLE_WATCHER: usize = 4;
+
+/// If an instance owning the same canonical database already has a live tray/IPC window,
+/// grant it foreground permission and request that it open/focus its main window.
+pub fn try_activate_existing_instance(window_title: &str) -> bool {
+    let title = HSTRING::from(window_title);
+    unsafe {
+        let Ok(hwnd) = FindWindowW(TRAY_WINDOW_CLASS, &title) else {
+            return false;
+        };
+        if hwnd.0.is_null() {
+            return false;
+        }
+        let mut pid = 0u32;
+        let _ = GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid != 0 {
+            let _ = AllowSetForegroundWindow(pid);
+        }
+        let mut result = 0usize;
+        let sent = SendMessageTimeoutW(
+            hwnd,
+            ACTIVATE_INSTANCE,
+            WPARAM(0),
+            LPARAM(0),
+            SMTO_ABORTIFHUNG | SMTO_NORMAL,
+            2000,
+            Some(&mut result),
+        );
+        sent.0 != 0 && result == ACTIVATE_ACK as usize
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct EnsureReport {
+    outcome: TrayEnsureOutcome,
+    modify_error: u32,
+    add_error: u32,
+    shell_present: bool,
+}
+
+pub struct TrayPollOutcome {
+    pub events: Vec<TrayEvent>,
+    pub force_restore: bool,
+    pub tray_healthy: bool,
+    pub diagnostic_log: Option<String>,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum BalloonTarget {
@@ -120,12 +173,52 @@ impl State {
         }
     }
 
-    fn ensure(&self, tooltip: &str) -> bool {
+    fn ensure(&self, tooltip: &str) -> EnsureReport {
         let data = self.data(tooltip);
         // Verify the icon still exists, or re-add it after Explorer restarts.
         unsafe {
-            Shell_NotifyIconW(NIM_MODIFY, &data).as_bool()
-                || Shell_NotifyIconW(NIM_ADD, &data).as_bool()
+            SetLastError(ERROR_SUCCESS);
+            if Shell_NotifyIconW(NIM_MODIFY, &data).as_bool() {
+                return EnsureReport {
+                    outcome: TrayEnsureOutcome::Registered,
+                    modify_error: 0,
+                    add_error: 0,
+                    shell_present: true,
+                };
+            }
+            let modify_error = GetLastError().0;
+            let shell_present = FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null())
+                .map(|hwnd| !hwnd.0.is_null())
+                .unwrap_or(false);
+            if modify_error == ERROR_TIMEOUT.0 {
+                return EnsureReport {
+                    outcome: TrayEnsureOutcome::Transient,
+                    modify_error,
+                    add_error: 0,
+                    shell_present,
+                };
+            }
+            SetLastError(ERROR_SUCCESS);
+            if Shell_NotifyIconW(NIM_ADD, &data).as_bool() {
+                return EnsureReport {
+                    outcome: TrayEnsureOutcome::Registered,
+                    modify_error,
+                    add_error: 0,
+                    shell_present: true,
+                };
+            }
+            let add_error = GetLastError().0;
+            let outcome = if add_error == ERROR_TIMEOUT.0 {
+                TrayEnsureOutcome::Transient
+            } else {
+                TrayEnsureOutcome::Failed
+            };
+            EnsureReport {
+                outcome,
+                modify_error,
+                add_error,
+                shell_present,
+            }
         }
     }
 }
@@ -135,6 +228,11 @@ pub struct TrayHost {
     receiver: mpsc::Receiver<TrayEvent>,
     recovery: RefCell<TrayRecovery>,
     last_ensure: Cell<Instant>,
+    tray_available: Cell<bool>,
+    had_tray_issue: Cell<bool>,
+    last_diagnostic_log: Cell<Option<Instant>>,
+    last_tooltip: RefCell<String>,
+    initial_tray_error: Option<String>,
 }
 
 impl TrayHost {
@@ -144,22 +242,26 @@ impl TrayHost {
         unsafe { &*self.state }
     }
 
-    pub fn new() -> Result<Self, String> {
+    pub fn new(window_title: &str) -> Result<Self, String> {
+        Self::new_internal(window_title, true)
+    }
+
+    fn new_internal(window_title: &str, register_icon: bool) -> Result<Self, String> {
         let (events, receiver) = mpsc::channel();
         unsafe {
             let module = GetModuleHandleW(None).map_err(|e| e.to_string())?;
-            let class = w!("StreamArchiveTrayWindow");
             let wc = WNDCLASSW {
                 lpfnWndProc: Some(wndproc),
                 hInstance: module.into(),
-                lpszClassName: class,
+                lpszClassName: TRAY_WINDOW_CLASS,
                 ..Default::default()
             };
             let _ = RegisterClassW(&wc);
+            let title = HSTRING::from(window_title);
             let hwnd = CreateWindowExW(
                 WS_EX_TOOLWINDOW,
-                class,
-                w!("Stream Archive tray"),
+                TRAY_WINDOW_CLASS,
+                &title,
                 WINDOW_STYLE(0),
                 0,
                 0,
@@ -171,23 +273,29 @@ impl TrayHost {
                 None,
             )
             .map_err(|e| e.to_string())?;
-            let icon = match LoadImageW(
-                Some(module.into()),
-                PCWSTR(std::ptr::without_provenance(1)),
-                IMAGE_ICON,
-                32,
-                32,
-                IMAGE_FLAGS(0),
-            ) {
-                Ok(handle) => HICON(handle.0),
-                Err(error) => {
-                    let _ = DestroyWindow(hwnd);
-                    return Err(error.to_string());
+            let icon = if register_icon {
+                match LoadImageW(
+                    Some(module.into()),
+                    PCWSTR(std::ptr::without_provenance(1)),
+                    IMAGE_ICON,
+                    32,
+                    32,
+                    IMAGE_FLAGS(0),
+                ) {
+                    Ok(handle) => HICON(handle.0),
+                    Err(error) => {
+                        let _ = DestroyWindow(hwnd);
+                        return Err(error.to_string());
+                    }
                 }
+            } else {
+                HICON::default()
             };
             let taskbar_created = RegisterWindowMessageW(w!("TaskbarCreated"));
             if taskbar_created == 0 {
-                let _ = DestroyIcon(icon);
+                if !icon.0.is_null() {
+                    let _ = DestroyIcon(icon);
+                }
                 let _ = DestroyWindow(hwnd);
                 return Err("TaskbarCreated message registration failed".into());
             }
@@ -203,23 +311,69 @@ impl TrayHost {
                 events,
             }));
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, state as isize);
-            let host = Self {
+            let mut host = Self {
                 state,
                 receiver,
                 recovery: RefCell::new(TrayRecovery::default()),
                 last_ensure: Cell::new(Instant::now()),
+                tray_available: Cell::new(false),
+                had_tray_issue: Cell::new(false),
+                last_diagnostic_log: Cell::new(None),
+                last_tooltip: RefCell::new(String::new()),
+                initial_tray_error: None,
             };
-            if !host.state().ensure("Stream Archive") {
-                return Err("Windows 트레이 아이콘 등록 실패".into());
+            if register_icon {
+                let initial = host.state().ensure("Stream Archive");
+                if initial.outcome == TrayEnsureOutcome::Registered {
+                    host.tray_available.set(true);
+                    *host.last_tooltip.borrow_mut() = "Stream Archive".into();
+                } else {
+                    host.had_tray_issue.set(true);
+                    host.initial_tray_error = Some(format!(
+                        "Windows 트레이 아이콘 등록 실패 (modify_err={}, add_err={}, shell_present={})",
+                        initial.modify_error, initial.add_error, initial.shell_present
+                    ));
+                }
             }
             Ok(host)
         }
     }
 
+    pub fn is_tray_available(&self) -> bool {
+        self.tray_available.get()
+    }
+
+    pub fn initial_tray_error(&self) -> Option<&str> {
+        self.initial_tray_error.as_deref()
+    }
+
+    fn should_emit_diagnostic_log(&self, now: Instant) -> bool {
+        let should = self
+            .last_diagnostic_log
+            .get()
+            .is_none_or(|last| now.duration_since(last) >= TRAY_DIAGNOSTIC_LOG_COOLDOWN);
+        if should {
+            self.last_diagnostic_log.set(Some(now));
+        }
+        should
+    }
+
     pub fn update_status(&self, summary: &str) {
-        *self.state().status.borrow_mut() = summary.to_string();
+        let mut status = self.state().status.borrow_mut();
+        let status_changed = *status != summary;
+        if status_changed {
+            *status = summary.to_string();
+        }
+        drop(status);
         let tooltip = format!("Stream Archive — {summary}");
-        let _ = self.state().ensure(&tooltip);
+        if !status_changed && self.tray_available.get() && *self.last_tooltip.borrow() == tooltip {
+            return;
+        }
+        let report = self.state().ensure(&tooltip);
+        if report.outcome == TrayEnsureOutcome::Registered {
+            self.tray_available.set(true);
+            *self.last_tooltip.borrow_mut() = tooltip;
+        }
     }
 
     pub fn set_watcher_running(&self, running: bool) {
@@ -247,8 +401,7 @@ impl TrayHost {
     }
 
     /// Drains Win32 tray events and processes periodic balloon / Explorer-restart recovery.
-    /// Returns `(events, force_restore_window)`.
-    pub fn poll(&self, window_visible: bool) -> (Vec<TrayEvent>, bool) {
+    pub fn poll(&self, window_visible: bool) -> TrayPollOutcome {
         let mut out = Vec::new();
         let mut saw_restart = false;
         while let Ok(ev) = self.receiver.try_recv() {
@@ -271,21 +424,65 @@ impl TrayHost {
         }
 
         let mut force_restore = false;
-        if saw_restart || now.duration_since(self.last_ensure.get()) >= Duration::from_secs(5) {
+        let mut tray_healthy = false;
+        let mut diagnostic_log = None;
+        if saw_restart || now.duration_since(self.last_ensure.get()) >= PERIODIC_ENSURE_INTERVAL {
             self.last_ensure.set(now);
             let status = self.state().status.borrow().clone();
             let tooltip = format!("Stream Archive — {status}");
-            let ok = self.state().ensure(&tooltip);
-            if self
+            let report = self.state().ensure(&tooltip);
+            let should_restore = self
                 .recovery
                 .borrow_mut()
-                .should_restore(ok, window_visible)
-            {
-                force_restore = true;
+                .record(report.outcome, window_visible);
+            match report.outcome {
+                TrayEnsureOutcome::Registered => {
+                    self.tray_available.set(true);
+                    *self.last_tooltip.borrow_mut() = tooltip;
+                    tray_healthy = true;
+                    if self.had_tray_issue.replace(false) {
+                        self.last_diagnostic_log.set(None);
+                        diagnostic_log = Some(format!(
+                            "[TRAY:INFO] Windows 트레이 아이콘 연결이 정상 복구되었습니다 (restart={saw_restart})."
+                        ));
+                    }
+                }
+                TrayEnsureOutcome::Transient => {
+                    self.had_tray_issue.set(true);
+                    if self.should_emit_diagnostic_log(now) {
+                        diagnostic_log = Some(format!(
+                            "[TRAY:WARN] Windows 트레이 확인이 일시적으로 시간 초과되었습니다 (modify_err={}, add_err={}, shell_present={}, restart={saw_restart}, visible={window_visible}). 창 상태는 유지합니다.",
+                            report.modify_error, report.add_error, report.shell_present
+                        ));
+                    }
+                }
+                TrayEnsureOutcome::Failed => {
+                    self.tray_available.set(false);
+                    self.had_tray_issue.set(true);
+                    let failures = self.recovery.borrow().failures();
+                    if should_restore {
+                        force_restore = true;
+                        self.last_diagnostic_log.set(Some(now));
+                        diagnostic_log = Some(format!(
+                            "[TRAY:WARN] Windows 트레이 복구가 연속 실패해 창을 다시 표시합니다 (failures={failures}, modify_err={}, add_err={}, shell_present={}, restart={saw_restart}).",
+                            report.modify_error, report.add_error, report.shell_present
+                        ));
+                    } else if self.should_emit_diagnostic_log(now) {
+                        diagnostic_log = Some(format!(
+                            "[TRAY:WARN] Windows 트레이 아이콘 확인 실패 (failures={failures}/3, modify_err={}, add_err={}, shell_present={}, restart={saw_restart}, visible={window_visible}).",
+                            report.modify_error, report.add_error, report.shell_present
+                        ));
+                    }
+                }
             }
         }
 
-        (out, force_restore)
+        TrayPollOutcome {
+            events: out,
+            force_restore,
+            tray_healthy,
+            diagnostic_log,
+        }
     }
 }
 
@@ -298,9 +495,13 @@ impl Drop for TrayHost {
             // Clear GWLP_USERDATA before Shell_NotifyIconW/DestroyWindow so re-entrant
             // window messages during teardown cannot observe a freeing State pointer.
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
-            let _ = Shell_NotifyIconW(NIM_DELETE, &state.data(""));
+            if !icon.0.is_null() {
+                let _ = Shell_NotifyIconW(NIM_DELETE, &state.data(""));
+            }
             let _ = DestroyWindow(hwnd);
-            let _ = DestroyIcon(icon);
+            if !icon.0.is_null() {
+                let _ = DestroyIcon(icon);
+            }
             drop(Box::from_raw(self.state));
         }
     }
@@ -318,6 +519,10 @@ unsafe extern "system" fn wndproc(
         if message == state.taskbar_created {
             let _ = state.events.send(TrayEvent::ShellRestart);
             return LRESULT(0);
+        }
+        if message == ACTIVATE_INSTANCE {
+            let _ = state.events.send(TrayEvent::Open);
+            return LRESULT(ACTIVATE_ACK);
         }
         if message == CALLBACK {
             match lparam.0 as u32 {
@@ -388,5 +593,34 @@ unsafe fn popup(state: &State) {
             }
         }
         let _ = DestroyMenu(menu);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn activate_existing_instance_targets_matching_scoped_window_only() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let title = format!("Stream Archive tray [ipc-test-{nonce}]");
+        let other = format!("Stream Archive tray [ipc-test-other-{nonce}]");
+
+        assert!(!try_activate_existing_instance(&title));
+
+        let host = TrayHost::new_internal(&title, false).expect("hidden IPC window");
+        assert!(!try_activate_existing_instance(&other));
+        assert!(try_activate_existing_instance(&title));
+
+        let outcome = host.poll(true);
+        assert_eq!(outcome.events, vec![TrayEvent::Open]);
+        assert!(!outcome.force_restore);
+
+        drop(host);
+        assert!(!try_activate_existing_instance(&title));
     }
 }
