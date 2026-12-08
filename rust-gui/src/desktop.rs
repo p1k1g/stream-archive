@@ -69,6 +69,62 @@ pub fn apply_native_window_icon(window: &gpui_kit::Window) {
 #[cfg(not(windows))]
 pub fn apply_native_window_icon(_window: &gpui_kit::Window) {}
 
+#[cfg(any(windows, test))]
+pub const TRAY_RECOVERY_MESSAGE: &str = "Windows 트레이를 복구하지 못해 창을 다시 표시했습니다.";
+#[cfg(any(windows, test))]
+pub const TRAY_INIT_MESSAGE_PREFIX: &str = "Windows 트레이 아이콘을 초기화하지 못했습니다";
+pub const TRAY_HIDE_UNAVAILABLE_MESSAGE: &str = "트레이 아이콘이 없어 창을 숨길 수 없습니다. 설정에서 창 닫기 동작을 변경하거나 창을 열어 두세요.";
+
+#[cfg(any(windows, test))]
+pub fn clear_tray_recovery_message(message: &mut String) -> bool {
+    if message == TRAY_RECOVERY_MESSAGE
+        || message == TRAY_HIDE_UNAVAILABLE_MESSAGE
+        || message.starts_with(TRAY_INIT_MESSAGE_PREFIX)
+    {
+        message.clear();
+        return true;
+    }
+    false
+}
+
+#[cfg(any(windows, test))]
+pub fn resolve_instance_database_path() -> Option<std::path::PathBuf> {
+    stream_archive_server::backend::resolve_backend_dir()
+        .ok()
+        .map(|backend_dir| stream_archive_server::store::Store::default_path(&backend_dir))
+}
+
+#[cfg(any(windows, test))]
+pub fn single_instance_window_title(database_path: Option<&std::path::Path>) -> String {
+    match database_path {
+        Some(path) => format!(
+            "Stream Archive tray [{}]",
+            stream_archive_server::runtime_owner::runtime_instance_id(path)
+        ),
+        None => "Stream Archive tray".into(),
+    }
+}
+
+#[cfg(windows)]
+pub fn bring_window_to_foreground(window: &gpui_kit::Window) {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        IsIconic, SW_RESTORE, SetForegroundWindow, ShowWindow,
+    };
+    let Some(hwnd) = extract_hwnd(window) else {
+        return;
+    };
+    // SAFETY: `hwnd` is a live top-level GPUI window handle on the UI thread.
+    unsafe {
+        if IsIconic(hwnd).as_bool() {
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+        }
+        let _ = SetForegroundWindow(hwnd);
+    }
+}
+
+#[cfg(not(windows))]
+pub fn bring_window_to_foreground(_window: &gpui_kit::Window) {}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SavedWindowBounds {
     pub x: i32,
@@ -220,8 +276,18 @@ pub fn close_request_blocked(
     (!settings_loaded && settings_busy) || close_choice_busy || dialog_visible || exit_pending
 }
 
-// Explorer can briefly reject icon registration while restarting. Only restore
-// a hidden window after repeated failures; a visible window needs no fallback.
+#[cfg(any(windows, test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrayEnsureOutcome {
+    Registered,
+    Transient,
+    Failed,
+}
+
+// Explorer can briefly reject or time out icon registration during restarts,
+// display wakeups, or remote desktop session transitions. Only restore a
+// hidden window after repeated non-transient failures; visible windows and
+// transient timeouts need no fallback.
 #[cfg(any(windows, test))]
 #[derive(Default)]
 pub struct TrayRecovery {
@@ -230,42 +296,102 @@ pub struct TrayRecovery {
 
 #[cfg(any(windows, test))]
 impl TrayRecovery {
-    pub fn should_restore(&mut self, registered: bool, visible: bool) -> bool {
-        if registered || visible {
+    pub fn record(&mut self, outcome: TrayEnsureOutcome, visible: bool) -> bool {
+        if visible || outcome == TrayEnsureOutcome::Registered {
             self.failures = 0;
+            return false;
+        }
+        if outcome == TrayEnsureOutcome::Transient {
             return false;
         }
         self.failures = self.failures.saturating_add(1);
         self.failures >= 3
+    }
+
+    pub fn failures(&self) -> u8 {
+        self.failures
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        DisplayRect, SavedWindowBounds, TrayRecovery, close_request_blocked, format_window_bounds,
-        parse_window_bounds, resolve_restored_bounds,
+        DisplayRect, SavedWindowBounds, TRAY_HIDE_UNAVAILABLE_MESSAGE, TRAY_INIT_MESSAGE_PREFIX,
+        TRAY_RECOVERY_MESSAGE, TrayEnsureOutcome, TrayRecovery, clear_tray_recovery_message,
+        close_request_blocked, format_window_bounds, parse_window_bounds, resolve_restored_bounds,
+        single_instance_window_title,
     };
+    use std::path::Path;
 
     #[test]
     fn transient_tray_failure_does_not_restore_hidden_window() {
         let mut recovery = TrayRecovery::default();
-        assert!(!recovery.should_restore(false, false));
-        assert!(!recovery.should_restore(false, false));
-        assert!(!recovery.should_restore(true, false));
-        assert!(!recovery.should_restore(false, false));
-        assert!(!recovery.should_restore(false, false));
-        assert!(recovery.should_restore(false, false));
+        assert!(!recovery.record(TrayEnsureOutcome::Failed, false));
+        assert!(!recovery.record(TrayEnsureOutcome::Failed, false));
+        assert!(!recovery.record(TrayEnsureOutcome::Registered, false));
+        assert!(!recovery.record(TrayEnsureOutcome::Failed, false));
+        assert!(!recovery.record(TrayEnsureOutcome::Failed, false));
+        assert!(recovery.record(TrayEnsureOutcome::Failed, false));
+    }
+
+    #[test]
+    fn timeout_outcomes_never_force_restore_hidden_window() {
+        let mut recovery = TrayRecovery::default();
+        for _ in 0..10 {
+            assert!(!recovery.record(TrayEnsureOutcome::Transient, false));
+        }
+        assert_eq!(recovery.failures(), 0);
+
+        assert!(!recovery.record(TrayEnsureOutcome::Failed, false));
+        assert!(!recovery.record(TrayEnsureOutcome::Transient, false));
+        assert_eq!(recovery.failures(), 1);
+        assert!(!recovery.record(TrayEnsureOutcome::Failed, false));
+        assert!(recovery.record(TrayEnsureOutcome::Failed, false));
     }
 
     #[test]
     fn visible_window_resets_tray_failure_streak() {
         let mut recovery = TrayRecovery::default();
         for _ in 0..3 {
-            recovery.should_restore(false, false);
+            recovery.record(TrayEnsureOutcome::Failed, false);
         }
-        assert!(!recovery.should_restore(false, true));
-        assert!(!recovery.should_restore(false, false));
+        assert!(!recovery.record(TrayEnsureOutcome::Failed, true));
+        assert!(!recovery.record(TrayEnsureOutcome::Failed, false));
+    }
+
+    #[test]
+    fn clear_tray_recovery_message_clears_only_tray_messages() {
+        let mut recovered = TRAY_RECOVERY_MESSAGE.to_string();
+        assert!(clear_tray_recovery_message(&mut recovered));
+        assert!(recovered.is_empty());
+
+        let mut init_err = format!("{TRAY_INIT_MESSAGE_PREFIX} (timeout). 창을 열어 두세요.");
+        assert!(clear_tray_recovery_message(&mut init_err));
+        assert!(init_err.is_empty());
+
+        let mut hide_err = TRAY_HIDE_UNAVAILABLE_MESSAGE.to_string();
+        assert!(clear_tray_recovery_message(&mut hide_err));
+        assert!(hide_err.is_empty());
+
+        let mut unrelated = "다른 시스템 안내 메시지".to_string();
+        assert!(!clear_tray_recovery_message(&mut unrelated));
+        assert_eq!(unrelated, "다른 시스템 안내 메시지");
+    }
+
+    #[test]
+    fn single_instance_window_title_scopes_by_database_path() {
+        let fallback = single_instance_window_title(None);
+        assert_eq!(fallback, "Stream Archive tray");
+
+        let title_a = single_instance_window_title(Some(Path::new("/tmp/a/stream-archive.db")));
+        let title_b = single_instance_window_title(Some(Path::new("/tmp/b/stream-archive.db")));
+        assert!(title_a.starts_with("Stream Archive tray ["));
+        assert!(title_a.ends_with(']'));
+        assert_ne!(title_a, title_b);
+        assert_eq!(
+            title_a,
+            single_instance_window_title(Some(Path::new("/tmp/a/stream-archive.db")))
+        );
     }
 
     #[test]

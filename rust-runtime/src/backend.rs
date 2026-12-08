@@ -359,7 +359,7 @@ pub fn read_safe_settings(_unused_path: &Path) -> Result<BTreeMap<String, String
 }
 
 #[cfg(windows)]
-fn strip_windows_verbatim_prefix(value: &str) -> String {
+pub(crate) fn strip_windows_verbatim_prefix(value: &str) -> String {
     if let Some(rest) = value.strip_prefix(r"\\?\UNC\") {
         return format!(r"\\{rest}");
     }

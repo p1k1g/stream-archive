@@ -123,6 +123,14 @@ pub(super) fn handle_request(
             let _ = core.save_window_bounds(&spec);
             return LoopAction::Continue;
         }
+        #[cfg(any(windows, test))]
+        Request::DesktopLog(line) => {
+            let logs = core.logs().clone();
+            runtime.spawn(async move {
+                logs.push(line).await;
+            });
+            return LoopAction::Continue;
+        }
         Request::Refresh => read_active_snapshot(
             core,
             runtime,

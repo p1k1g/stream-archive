@@ -22,6 +22,11 @@ impl AppController {
         let _ = self.sender.send(Request::DesktopStatus);
     }
 
+    #[cfg(any(windows, test))]
+    pub fn log_desktop_event(&self, line: String) {
+        let _ = self.sender.send(Request::DesktopLog(line));
+    }
+
     pub fn handle_window_close_requested(&mut self) -> bool {
         if crate::desktop::close_request_blocked(
             self.state.settings_loaded,
