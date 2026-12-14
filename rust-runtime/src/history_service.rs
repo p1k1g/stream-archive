@@ -72,12 +72,15 @@ fn load_history_filtered(
     let conn = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     conn.busy_timeout(std::time::Duration::from_secs(5))?;
     let has_date_filter = normalized.from.is_some() || normalized.to.is_some();
+    // A pre-filter LIMIT could hide matches beyond the first page.
+    let filtered = has_date_filter || normalized.needle.is_some() || normalized.statuses.is_some();
+    let sql_limit = if filtered { -1_i64 } else { limit as i64 };
 
     let mut live_stmt = conn.prepare(
-        "SELECT COALESCE(platform,'SOOP'),id,account,channel_name,bno,title,file_path,started_at,ended_at,duration_seconds,size_bytes,reason,status FROM live_recordings ORDER BY started_at DESC",
+        "SELECT COALESCE(platform,'SOOP'),id,account,channel_name,bno,title,file_path,started_at,ended_at,duration_seconds,size_bytes,reason,status FROM live_recordings ORDER BY started_at DESC LIMIT ?1",
     )?;
     let mut live = Vec::with_capacity(limit.min(128));
-    let mut live_rows = live_stmt.query([])?;
+    let mut live_rows = live_stmt.query([sql_limit])?;
     while let Some(row) = live_rows.next()? {
         let item = LiveHistoryItem {
             platform: stored_platform(row.get(0)?),
@@ -115,10 +118,10 @@ fn load_history_filtered(
     }
 
     let mut vod_stmt = conn.prepare(
-        "SELECT COALESCE(platform,'SOOP'),id,COALESCE(kind,'JOB'),COALESCE(vod_url,''),COALESCE(title,''),COALESCE(streamer,''),COALESCE(part_count,0),COALESCE(state,'UNKNOWN'),output_file,COALESCE(message,''),started_at,finished_at FROM vod_jobs ORDER BY COALESCE(started_at,updated_at) DESC",
+        "SELECT COALESCE(platform,'SOOP'),id,COALESCE(kind,'JOB'),COALESCE(vod_url,''),COALESCE(title,''),COALESCE(streamer,''),COALESCE(part_count,0),COALESCE(state,'UNKNOWN'),output_file,COALESCE(message,''),started_at,finished_at FROM vod_jobs ORDER BY COALESCE(started_at,updated_at) DESC LIMIT ?1",
     )?;
     let mut vod = Vec::with_capacity(limit.min(128));
-    let mut vod_rows = vod_stmt.query([])?;
+    let mut vod_rows = vod_stmt.query([sql_limit])?;
     while let Some(row) = vod_rows.next()? {
         let item = VodHistoryItem {
             platform: stored_platform(row.get(0)?),
@@ -313,6 +316,9 @@ pub fn history_timestamp_sort_key(timestamp: &str) -> i64 {
 }
 
 fn date_matches(timestamp: &str, from: Option<&str>, to: Option<&str>) -> bool {
+    if from.is_none() && to.is_none() {
+        return true;
+    }
     let local_date = DateTime::parse_from_rfc3339(timestamp)
         .map(|value| {
             value
@@ -479,6 +485,14 @@ mod tests {
             ..Default::default()
         };
         store.upsert_vod(&status).unwrap();
+        // The newest row does not match. Applying LIMIT before filtering loses job-1.
+        let newer = VodJobStatus {
+            job_id: Some("job-2".into()),
+            message: "unrelated".into(),
+            started_at: Some("2026-09-08T03:30:00Z".into()),
+            ..status
+        };
+        store.upsert_vod(&newer).unwrap();
 
         let history = load_history(
             store.path(),

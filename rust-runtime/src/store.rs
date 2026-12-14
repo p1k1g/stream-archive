@@ -77,6 +77,8 @@ CREATE TABLE IF NOT EXISTS vod_jobs (
 );
 CREATE INDEX IF NOT EXISTS ix_vod_jobs_started
     ON vod_jobs(started_at DESC, updated_at DESC);
+CREATE INDEX IF NOT EXISTS ix_vod_jobs_history
+    ON vod_jobs(COALESCE(started_at, updated_at) DESC);
 
 CREATE TABLE IF NOT EXISTS vod_queue (
     id TEXT PRIMARY KEY,
