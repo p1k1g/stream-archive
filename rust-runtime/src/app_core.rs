@@ -1089,6 +1089,11 @@ impl StreamArchiveCore {
                 outcome.restored.file_name, outcome.safety_backup.file_name
             ))
             .await;
+        if let Some(warning) = &outcome.cleanup_warning {
+            self.logs
+                .push(format!("[BACKUP:WARN] post-restore cleanup: {warning}"))
+                .await;
+        }
         Ok(outcome)
     }
 

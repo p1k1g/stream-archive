@@ -47,7 +47,11 @@ fn backup_row(item: &BackupInfo) -> BackupRowView {
     BackupRowView {
         file_name: item.file_name.clone(),
         kind: backup_kind_label(&item.kind).into(),
-        created_at: format_history_timestamp_local(&item.created_at),
+        created_at: format!(
+            "{} · 검사 {}",
+            format_history_timestamp_local(&item.created_at),
+            format_history_timestamp_local(&item.checked_at)
+        ),
         size: format_bytes(item.size_bytes),
         sha256: item.sha256.clone(),
         integrity_tone: integrity_tone(&integrity).into(),
@@ -259,6 +263,7 @@ mod tests {
                 size_bytes: 1024 * 1024,
                 sha256: "abcdef".into(),
                 integrity: "OK".into(),
+                checked_at: "2026-09-18T11:01:00Z".into(),
             }],
         };
         let rows = backup_rows(&snapshot);
@@ -278,6 +283,7 @@ mod tests {
             size_bytes: 1,
             sha256: "x".into(),
             integrity: "HASH_MISMATCH".into(),
+            checked_at: "2026-09-18T11:01:00Z".into(),
         };
         let row = backup_row(&item);
         assert_eq!(row.integrity_tone, "error");
