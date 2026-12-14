@@ -31,7 +31,6 @@ use uuid::Uuid;
 
 const MAX_CONCURRENT_REMUX_JOBS: usize = 2;
 const SHUTDOWN_JOIN_TIMEOUT: Duration = Duration::from_secs(5);
-static REMUX_FINALIZE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum RemuxFormat {
@@ -238,11 +237,6 @@ pub fn unique_remux_target(source: &Path, extension: &str) -> Result<PathBuf> {
 
 /// Atomically publish `staging` to a collision-free output path without ever
 /// overwriting an existing file.
-///
-/// Uses `fs::hard_link` + `fs::remove_file` (guaranteed no-replace on both
-/// POSIX and NTFS/Windows), serialized by `REMUX_FINALIZE_LOCK`, with a
-/// lock-serialized fallback to `fs::rename` only on filesystems where hard
-/// links are unsupported (e.g. FAT32/exFAT/network mounts).
 pub(crate) fn finalize_remux_output(
     staging: &Path,
     source: &Path,
@@ -252,18 +246,12 @@ pub(crate) fn finalize_remux_output(
     let stem = source
         .file_stem()
         .ok_or_else(|| anyhow!("remux source has no file stem: {}", source.display()))?;
-    let _guard = REMUX_FINALIZE_LOCK
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
     for index in 1..=9999 {
         let candidate = remux_target_candidate(parent, stem, extension, index);
-        match fs::hard_link(staging, &candidate) {
-            Ok(()) => {
-                let _ = fs::remove_file(staging);
-                return Ok(candidate);
-            }
+        match crate::file_publish::move_no_replace(staging, &candidate) {
+            Ok(()) => return Ok(candidate),
             Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            Err(err) => {
                 return Err(err).with_context(|| {
                     format!(
                         "failed to finalize remux file {} -> {}",
@@ -271,19 +259,6 @@ pub(crate) fn finalize_remux_output(
                         candidate.display()
                     )
                 });
-            }
-            Err(_) => {
-                if fs::symlink_metadata(&candidate).is_ok() {
-                    continue;
-                }
-                fs::rename(staging, &candidate).with_context(|| {
-                    format!(
-                        "failed to finalize remux file {} -> {}",
-                        staging.display(),
-                        candidate.display()
-                    )
-                })?;
-                return Ok(candidate);
             }
         }
     }
