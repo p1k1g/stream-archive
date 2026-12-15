@@ -100,7 +100,10 @@ CREATE TABLE IF NOT EXISTS vod_queue (
     created_at TEXT NOT NULL,
     started_at TEXT,
     finished_at TEXT,
-    updated_at TEXT NOT NULL
+    updated_at TEXT NOT NULL,
+    sort_order INTEGER NOT NULL DEFAULT 0,
+    auto_retries INTEGER NOT NULL DEFAULT 0,
+    next_retry_at TEXT
 );
 CREATE INDEX IF NOT EXISTS ix_vod_queue_state_created
     ON vod_queue(state, created_at);
@@ -519,7 +522,7 @@ impl Store {
             params![now],
         )?;
         conn.execute(
-            "UPDATE vod_queue SET state='INTERRUPTED', message='서버 재시작으로 중단됨 · 재시도 가능', finished_at=COALESCE(finished_at, ?1), updated_at=?1 WHERE state IN ('STARTING','RUNNING','CANCELLING')",
+            "UPDATE vod_queue SET state='INTERRUPTED', message='서버 재시작으로 중단됨 · 재시도 가능', next_retry_at=NULL, finished_at=COALESCE(finished_at, ?1), updated_at=?1 WHERE state IN ('STARTING','RUNNING','CANCELLING')",
             params![now],
         )?;
         Ok(())
@@ -1171,38 +1174,72 @@ fn ensure_multiplatform_schema(conn: &mut Connection) -> Result<()> {
     add_platform_column_if_missing(conn, "live_recordings")?;
     add_platform_column_if_missing(conn, "vod_jobs")?;
     add_platform_column_if_missing(conn, "vod_queue")?;
+    ensure_vod_queue_columns(conn)?;
     Ok(())
 }
 
-fn ensure_channel_override_columns(conn: &Connection) -> Result<()> {
-    let columns = table_columns(conn, "channels")?;
+fn ensure_columns(conn: &Connection, table: &str, specs: &[(&str, &str)]) -> Result<()> {
+    let columns = table_columns(conn, table)?;
     let has = |col: &str| {
         columns
             .iter()
             .any(|(name, _)| name.eq_ignore_ascii_case(col))
     };
-    for (name, ddl) in [
-        (
-            "quality_override",
-            "ALTER TABLE channels ADD COLUMN quality_override TEXT NOT NULL DEFAULT ''",
-        ),
-        (
-            "remux_override",
-            "ALTER TABLE channels ADD COLUMN remux_override TEXT NOT NULL DEFAULT ''",
-        ),
-        (
-            "mute_notifications",
-            "ALTER TABLE channels ADD COLUMN mute_notifications INTEGER NOT NULL DEFAULT 0",
-        ),
-        (
-            "notes",
-            "ALTER TABLE channels ADD COLUMN notes TEXT NOT NULL DEFAULT ''",
-        ),
-    ] {
+    for (name, ddl) in specs {
         if !has(name) {
             conn.execute_batch(ddl)?;
         }
     }
+    Ok(())
+}
+
+fn ensure_channel_override_columns(conn: &Connection) -> Result<()> {
+    ensure_columns(
+        conn,
+        "channels",
+        &[
+            (
+                "quality_override",
+                "ALTER TABLE channels ADD COLUMN quality_override TEXT NOT NULL DEFAULT ''",
+            ),
+            (
+                "remux_override",
+                "ALTER TABLE channels ADD COLUMN remux_override TEXT NOT NULL DEFAULT ''",
+            ),
+            (
+                "mute_notifications",
+                "ALTER TABLE channels ADD COLUMN mute_notifications INTEGER NOT NULL DEFAULT 0",
+            ),
+            (
+                "notes",
+                "ALTER TABLE channels ADD COLUMN notes TEXT NOT NULL DEFAULT ''",
+            ),
+        ],
+    )
+}
+
+fn ensure_vod_queue_columns(conn: &Connection) -> Result<()> {
+    ensure_columns(
+        conn,
+        "vod_queue",
+        &[
+            (
+                "sort_order",
+                "ALTER TABLE vod_queue ADD COLUMN sort_order INTEGER NOT NULL DEFAULT 0",
+            ),
+            (
+                "auto_retries",
+                "ALTER TABLE vod_queue ADD COLUMN auto_retries INTEGER NOT NULL DEFAULT 0",
+            ),
+            (
+                "next_retry_at",
+                "ALTER TABLE vod_queue ADD COLUMN next_retry_at TEXT",
+            ),
+        ],
+    )?;
+    conn.execute_batch(
+        "CREATE INDEX IF NOT EXISTS ix_vod_queue_state_order ON vod_queue(state, sort_order, created_at);",
+    )?;
     Ok(())
 }
 
@@ -1455,5 +1492,48 @@ mod tests {
         assert_eq!(reloaded[0].remux_override, "MP4");
         assert!(reloaded[0].mute_notifications);
         assert_eq!(reloaded[0].notes, "게임");
+    }
+
+    #[test]
+    fn legacy_vod_queue_table_migrates_order_and_retry_columns_without_data_loss() {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("legacy-queue.db");
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                r#"CREATE TABLE vod_queue (
+                    id TEXT PRIMARY KEY,
+                    platform TEXT NOT NULL DEFAULT 'SOOP',
+                    request_json TEXT NOT NULL,
+                    vod_url TEXT NOT NULL,
+                    output_directory TEXT NOT NULL,
+                    state TEXT NOT NULL,
+                    attempts INTEGER NOT NULL DEFAULT 0,
+                    message TEXT NOT NULL DEFAULT '',
+                    title TEXT NOT NULL DEFAULT '',
+                    streamer TEXT NOT NULL DEFAULT '',
+                    output_file TEXT,
+                    created_at TEXT NOT NULL,
+                    started_at TEXT,
+                    finished_at TEXT,
+                    updated_at TEXT NOT NULL
+                );
+                INSERT INTO vod_queue(id,platform,request_json,vod_url,output_directory,state,attempts,message,created_at,updated_at)
+                VALUES('legacy-q1','SOOP','{}','https://vod.sooplive.com/player/1','C:\VOD','QUEUED',0,'대기 중','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z');"#,
+            )
+            .unwrap();
+        }
+        let store = Store::open(db_path).unwrap();
+        let conn = store.conn().unwrap();
+        let (sort_order, auto_retries, next_retry_at): (i64, i64, Option<String>) = conn
+            .query_row(
+                "SELECT sort_order, auto_retries, next_retry_at FROM vod_queue WHERE id='legacy-q1'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(sort_order, 0);
+        assert_eq!(auto_retries, 0);
+        assert!(next_retry_at.is_none());
     }
 }

@@ -14,8 +14,8 @@ use crate::{
         load_history,
     },
     model::{
-        Channel, HistoryResponse, NativeWatcherStatus, VodAnalyzeRequest, VodBatchEnqueueResult,
-        VodDownloadRequest, VodJobStatus, VodQueueItem, VodQueueSnapshot,
+        Channel, HistoryResponse, NativeWatcherStatus, QueueMoveDirection, VodAnalyzeRequest,
+        VodBatchEnqueueResult, VodDownloadRequest, VodJobStatus, VodQueueItem, VodQueueSnapshot,
     },
     native_watcher::NativeWatcherManager,
     primary_config::{
@@ -1086,6 +1086,20 @@ impl StreamArchiveCore {
         let _config_guard = self.config_write_lock.lock().await;
         let retried = self.queue.retry_failed().await?;
         Ok((retried, self.queue.snapshot().await?))
+    }
+
+    pub async fn reorder_queue_item(
+        &self,
+        id: &str,
+        direction: QueueMoveDirection,
+    ) -> Result<VodQueueSnapshot> {
+        let _config_guard = self.config_write_lock.lock().await;
+        self.queue.reorder(id, direction).await?;
+        self.queue.snapshot().await
+    }
+
+    pub async fn set_queue_paused(&self, paused: bool) -> Result<VodQueueSnapshot> {
+        self.queue.set_paused(paused).await
     }
 
     pub fn history(&self, filter: &HistoryFilter) -> Result<HistoryResponse> {

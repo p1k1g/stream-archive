@@ -192,6 +192,11 @@ pub struct QueueDisplayRow {
     pub can_cancel: bool,
     pub can_retry: bool,
     pub can_remove: bool,
+    pub queue_position: Option<usize>,
+    pub can_move_up: bool,
+    pub can_move_down: bool,
+    pub waiting_auto_retry: bool,
+    pub auto_retry_label: String,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -401,6 +406,7 @@ pub struct UiState {
     // Queue
     pub queue_rows: Vec<QueueDisplayRow>,
     pub expanded_queue_id: String,
+    pub queue_paused: bool,
     pub queue_busy: bool,
     pub queue_loaded: bool,
     pub queue_message: String,
@@ -589,6 +595,7 @@ impl Default for UiState {
 
             queue_rows: Vec::new(),
             expanded_queue_id: String::new(),
+            queue_paused: false,
             queue_busy: true,
             queue_loaded: false,
             queue_message: "VOD 대기열을 불러오는 중...".into(),

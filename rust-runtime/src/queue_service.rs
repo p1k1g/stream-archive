@@ -1,15 +1,16 @@
 use crate::{
     backend::LogBuffer,
     model::{
-        VodBatchEnqueueResult, VodDownloadRequest, VodJobStatus, VodQueueItem, VodQueueSnapshot,
+        QueueMoveDirection, VodBatchEnqueueResult, VodDownloadRequest, VodJobStatus, VodQueueItem,
+        VodQueueSnapshot,
     },
     store::Store,
     support::platform::{PlatformId, detect_vod_platform},
     vod::{VodManager, validate_download_request},
 };
 use anyhow::{Context, Result, bail};
-use chrono::Utc;
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use chrono::{DateTime, SecondsFormat, Utc};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use std::{
     collections::HashSet,
     sync::{
@@ -25,6 +26,7 @@ use tokio::{
 use uuid::Uuid;
 
 pub const QUEUE_LIMIT: usize = 100;
+pub const MAX_AUTO_RETRIES: u32 = 3;
 const WORKER_IDLE: Duration = Duration::from_secs(5);
 const STATUS_POLL: Duration = Duration::from_millis(500);
 
@@ -42,6 +44,7 @@ pub struct VodQueueManager {
     lifecycle_lock: Arc<Mutex<()>>,
     active_id: Arc<Mutex<Option<String>>>,
     worker_started: Arc<AtomicBool>,
+    paused: Arc<AtomicBool>,
     stopping: Arc<AtomicBool>,
     worker_task: Arc<Mutex<Option<JoinHandle<()>>>>,
     wake: Arc<Notify>,
@@ -80,6 +83,7 @@ impl VodQueueManager {
             lifecycle_lock,
             active_id: Arc::new(Mutex::new(None)),
             worker_started: Arc::new(AtomicBool::new(false)),
+            paused: Arc::new(AtomicBool::new(false)),
             stopping: Arc::new(AtomicBool::new(false)),
             worker_task: Arc::new(Mutex::new(None)),
             wake: Arc::new(Notify::new()),
@@ -142,10 +146,31 @@ impl VodQueueManager {
     fn mark_interrupted(&self) -> Result<()> {
         let now = Utc::now().to_rfc3339();
         self.conn()?.execute(
-            "UPDATE vod_queue SET state='INTERRUPTED', message='서버 재시작으로 중단됨 · 재시도 가능', finished_at=COALESCE(finished_at, ?1), updated_at=?1 WHERE state IN ('STARTING','RUNNING','CANCELLING')",
+            "UPDATE vod_queue SET state='INTERRUPTED', message='서버 재시작으로 중단됨 · 재시도 가능', next_retry_at=NULL, finished_at=COALESCE(finished_at, ?1), updated_at=?1 WHERE state IN ('STARTING','RUNNING','CANCELLING')",
             params![now],
         )?;
         Ok(())
+    }
+
+    pub fn is_paused(&self) -> bool {
+        self.paused.load(Ordering::Acquire)
+    }
+
+    pub async fn set_paused(&self, paused: bool) -> Result<VodQueueSnapshot> {
+        let prev = self.paused.swap(paused, Ordering::AcqRel);
+        if !paused {
+            self.wake.notify_one();
+        }
+        if prev != paused {
+            self.logs
+                .push(if paused {
+                    "[VOD_QUEUE] paused".to_string()
+                } else {
+                    "[VOD_QUEUE] resumed".to_string()
+                })
+                .await;
+        }
+        self.snapshot().await
     }
 
     pub async fn enqueue(&self, req: VodDownloadRequest) -> Result<VodQueueItem> {
@@ -168,16 +193,18 @@ impl VodQueueManager {
             if pending >= QUEUE_LIMIT as i64 {
                 bail!("VOD 다운로드 큐는 실행/대기 작업을 최대 {QUEUE_LIMIT}건까지 보관합니다.");
             }
+            let sort_order = next_sort_order(&tx)?;
             tx.execute(
-                r#"INSERT INTO vod_queue(id,platform,request_json,vod_url,output_directory,state,attempts,message,created_at,updated_at)
-                   VALUES(?1,?2,?3,?4,?5,'QUEUED',0,'대기 중',?6,?6)"#,
+                r#"INSERT INTO vod_queue(id,platform,request_json,vod_url,output_directory,state,attempts,message,created_at,updated_at,sort_order,auto_retries,next_retry_at)
+                   VALUES(?1,?2,?3,?4,?5,'QUEUED',0,'대기 중',?6,?6,?7,0,NULL)"#,
                 params![
                     id,
                     platform.as_str(),
                     request_json,
                     req.vod_url,
                     req.output_directory,
-                    now
+                    now,
+                    sort_order
                 ],
             )?;
             tx.commit()?;
@@ -260,6 +287,7 @@ impl VodQueueManager {
         Ok(VodQueueSnapshot {
             active_id,
             queued_count: queued_count.max(0) as usize,
+            paused: self.paused.load(Ordering::Acquire),
             items,
         })
     }
@@ -292,7 +320,7 @@ impl VodQueueManager {
         }
         let now = Utc::now().to_rfc3339();
         let changed = self.conn()?.execute(
-            "UPDATE vod_queue SET state='CANCELLED', message='대기열에서 취소됨', finished_at=?2, updated_at=?2 WHERE id=?1 AND state='QUEUED'",
+            "UPDATE vod_queue SET state='CANCELLED', message='대기열에서 취소됨', next_retry_at=NULL, finished_at=?2, updated_at=?2 WHERE id=?1 AND state='QUEUED'",
             params![id, now],
         )?;
         if changed == 0 {
@@ -309,15 +337,81 @@ impl VodQueueManager {
             bail!("VOD queue is shutting down");
         }
         let now = Utc::now().to_rfc3339();
-        let changed = self.conn()?.execute(
-            "UPDATE vod_queue SET state='QUEUED', message='재시도 대기 중', output_file=NULL, started_at=NULL, finished_at=NULL, updated_at=?2 WHERE id=?1 AND state IN ('FAILED','CANCELLED','INTERRUPTED')",
-            params![id, now],
-        )?;
+        let changed = {
+            let mut conn = self.conn()?;
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let immediate_backoff = tx.execute(
+                "UPDATE vod_queue SET next_retry_at=NULL, auto_retries=0, message='즉시 재시도 대기 중', updated_at=?2 WHERE id=?1 AND state='QUEUED' AND next_retry_at IS NOT NULL",
+                params![id, now],
+            )?;
+            let changed = if immediate_backoff > 0 {
+                immediate_backoff
+            } else {
+                let sort_order = next_sort_order(&tx)?;
+                tx.execute(
+                    "UPDATE vod_queue SET state='QUEUED', sort_order=?3, auto_retries=0, next_retry_at=NULL, message='재시도 대기 중', output_file=NULL, started_at=NULL, finished_at=NULL, updated_at=?2 WHERE id=?1 AND state IN ('FAILED','CANCELLED','INTERRUPTED')",
+                    params![id, now, sort_order],
+                )?
+            };
+            tx.commit()?;
+            changed
+        };
         if changed == 0 {
             bail!("재시도할 수 있는 작업이 아닙니다.");
         }
         self.logs
             .push(format!("[VOD_QUEUE] retry queued id={id}"))
+            .await;
+        self.wake.notify_one();
+        Ok(())
+    }
+
+    pub async fn reorder(&self, id: &str, direction: QueueMoveDirection) -> Result<()> {
+        let now = Utc::now().to_rfc3339();
+        {
+            let mut conn = self.conn()?;
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let mut ids: Vec<String> = {
+                let mut stmt = tx.prepare(
+                    "SELECT id FROM vod_queue WHERE state='QUEUED' ORDER BY sort_order ASC, created_at ASC, id ASC",
+                )?;
+                stmt.query_map([], |row| row.get(0))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?
+            };
+            let Some(pos) = ids.iter().position(|entry| entry == id) else {
+                bail!("대기 중인 항목만 순서를 변경할 수 있습니다.");
+            };
+            match direction {
+                QueueMoveDirection::Top if pos > 0 => {
+                    let moved = ids.remove(pos);
+                    ids.insert(0, moved);
+                }
+                QueueMoveDirection::Up if pos > 0 => {
+                    ids.swap(pos - 1, pos);
+                }
+                QueueMoveDirection::Down if pos + 1 < ids.len() => {
+                    ids.swap(pos, pos + 1);
+                }
+                _ => {}
+            }
+            for (idx, item_id) in ids.iter().enumerate() {
+                let order = (idx + 1) as i64;
+                if item_id == id {
+                    tx.execute(
+                        "UPDATE vod_queue SET sort_order=?1, updated_at=?2 WHERE id=?3",
+                        params![order, now, item_id],
+                    )?;
+                } else {
+                    tx.execute(
+                        "UPDATE vod_queue SET sort_order=?1 WHERE id=?2",
+                        params![order, item_id],
+                    )?;
+                }
+            }
+            tx.commit()?;
+        }
+        self.logs
+            .push(format!("[VOD_QUEUE] reordered id={id} dir={direction:?}"))
             .await;
         self.wake.notify_one();
         Ok(())
@@ -365,10 +459,26 @@ impl VodQueueManager {
             bail!("VOD queue is shutting down");
         }
         let now = Utc::now().to_rfc3339();
-        let changed = self.conn()?.execute(
-            "UPDATE vod_queue SET state='QUEUED', message='재시도 대기 중', output_file=NULL, started_at=NULL, finished_at=NULL, updated_at=?1 WHERE state IN ('FAILED','INTERRUPTED')",
-            params![now],
-        )?;
+        let changed = {
+            let mut conn = self.conn()?;
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let ids: Vec<String> = {
+                let mut stmt = tx.prepare(
+                    "SELECT id FROM vod_queue WHERE state IN ('FAILED','INTERRUPTED') ORDER BY created_at ASC, id ASC",
+                )?;
+                stmt.query_map([], |row| row.get(0))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?
+            };
+            let mut updated = 0usize;
+            for (order, item_id) in (next_sort_order(&tx)?..).zip(ids) {
+                updated += tx.execute(
+                    "UPDATE vod_queue SET state='QUEUED', sort_order=?3, auto_retries=0, next_retry_at=NULL, message='재시도 대기 중', output_file=NULL, started_at=NULL, finished_at=NULL, updated_at=?2 WHERE id=?1 AND state IN ('FAILED','INTERRUPTED')",
+                    params![item_id, now, order],
+                )?;
+            }
+            tx.commit()?;
+            updated
+        };
         if changed > 0 {
             self.logs
                 .push(format!("[VOD_QUEUE] retried failed count={changed}"))
@@ -391,6 +501,10 @@ impl VodQueueManager {
             if self.stopping.load(Ordering::Acquire) {
                 break;
             }
+            if self.paused.load(Ordering::Acquire) {
+                self.wait_for_work(WORKER_IDLE).await;
+                continue;
+            }
             if self.active_id.lock().await.is_some() || self.vod.status().await.running {
                 self.wait_for_work(Duration::from_millis(750)).await;
                 continue;
@@ -401,6 +515,11 @@ impl VodQueueManager {
                 drop(lifecycle_guard);
                 break;
             }
+            if self.paused.load(Ordering::Acquire) {
+                drop(lifecycle_guard);
+                self.wait_for_work(WORKER_IDLE).await;
+                continue;
+            }
             if self.vod.status().await.running {
                 drop(lifecycle_guard);
                 self.wait_for_work(Duration::from_millis(750)).await;
@@ -410,7 +529,7 @@ impl VodQueueManager {
                 Ok(Some(item)) => item,
                 Ok(None) => {
                     drop(lifecycle_guard);
-                    self.wait_for_work(WORKER_IDLE).await;
+                    self.wait_for_work(self.next_retry_wait()).await;
                     continue;
                 }
                 Err(err) => {
@@ -437,13 +556,26 @@ impl VodQueueManager {
             let started = match started {
                 Ok(status) => status,
                 Err(err) => {
-                    let _ = self.fail_start(&claimed.id, &format!("VOD 시작 실패: {err:#}"));
-                    self.logs
-                        .push(format!(
-                            "[VOD_QUEUE:ERR] start failed id={} err={err:#}",
-                            claimed.id
-                        ))
-                        .await;
+                    let err_msg = format!("VOD 시작 실패: {err:#}");
+                    if !self.stopping.load(Ordering::Acquire)
+                        && let Ok(Some((attempt, backoff))) =
+                            self.try_schedule_auto_retry(&claimed.id, &err_msg, None)
+                    {
+                        self.logs
+                            .push(format!(
+                                "[VOD_QUEUE:WARN] start transient failure id={} auto_retry={attempt}/{MAX_AUTO_RETRIES} backoff={backoff}s err={err:#}",
+                                claimed.id
+                            ))
+                            .await;
+                    } else {
+                        let _ = self.fail_start(&claimed.id, &err_msg);
+                        self.logs
+                            .push(format!(
+                                "[VOD_QUEUE:ERR] start failed id={} err={err:#}",
+                                claimed.id
+                            ))
+                            .await;
+                    }
                     *self.active_id.lock().await = None;
                     continue;
                 }
@@ -464,18 +596,7 @@ impl VodQueueManager {
             loop {
                 tokio::time::sleep(STATUS_POLL).await;
                 if let Some(status) = self.vod.terminal_status(&job_id).await {
-                    let _ = self.finish_item(&claimed.id, &status);
-                    let level = if status.state == "COMPLETED" {
-                        "VOD_QUEUE"
-                    } else {
-                        "VOD_QUEUE:WARN"
-                    };
-                    self.logs
-                        .push(format!(
-                            "[{level}] finished id={} state={} message={}",
-                            claimed.id, status.state, status.message
-                        ))
-                        .await;
+                    self.complete_worker_item(&claimed.id, &status).await;
                     break;
                 }
                 let status = self.vod.status().await;
@@ -487,18 +608,7 @@ impl VodQueueManager {
                     continue;
                 }
                 if !status.running {
-                    let _ = self.finish_item(&claimed.id, &status);
-                    let level = if status.state == "COMPLETED" {
-                        "VOD_QUEUE"
-                    } else {
-                        "VOD_QUEUE:WARN"
-                    };
-                    self.logs
-                        .push(format!(
-                            "[{level}] finished id={} state={} message={}",
-                            claimed.id, status.state, status.message
-                        ))
-                        .await;
+                    self.complete_worker_item(&claimed.id, &status).await;
                     break;
                 }
             }
@@ -507,13 +617,42 @@ impl VodQueueManager {
         self.worker_started.store(false, Ordering::Release);
     }
 
+    async fn complete_worker_item(&self, id: &str, status: &VodJobStatus) {
+        if status.state == "FAILED"
+            && !self.stopping.load(Ordering::Acquire)
+            && let Ok(Some((attempt, backoff))) =
+                self.try_schedule_auto_retry(id, &status.message, Some(status))
+        {
+            self.logs
+                .push(format!(
+                    "[VOD_QUEUE:WARN] transient failure id={id} auto_retry={attempt}/{MAX_AUTO_RETRIES} backoff={backoff}s message={}",
+                    status.message
+                ))
+                .await;
+            return;
+        }
+        let _ = self.finish_item(id, status);
+        let level = if status.state == "COMPLETED" {
+            "VOD_QUEUE"
+        } else {
+            "VOD_QUEUE:WARN"
+        };
+        self.logs
+            .push(format!(
+                "[{level}] finished id={id} state={} message={}",
+                status.state, status.message
+            ))
+            .await;
+    }
+
     fn claim_next(&self) -> Result<Option<ClaimedItem>> {
         let mut conn = self.conn()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let now_cmp = utc_now_secs();
         let row = tx
             .query_row(
-                "SELECT id,request_json FROM vod_queue WHERE state='QUEUED' ORDER BY created_at,id LIMIT 1",
-                [],
+                "SELECT id,request_json FROM vod_queue WHERE state='QUEUED' AND (next_retry_at IS NULL OR next_retry_at <= ?1) ORDER BY sort_order ASC, created_at ASC, id ASC LIMIT 1",
+                params![now_cmp],
                 |row| {
                     Ok(ClaimedItem {
                         id: row.get(0)?,
@@ -528,11 +667,99 @@ impl VodQueueManager {
         };
         let now = Utc::now().to_rfc3339();
         let changed = tx.execute(
-            "UPDATE vod_queue SET state='STARTING', attempts=attempts+1, message='작업 시작 중…', started_at=?2, finished_at=NULL, updated_at=?2 WHERE id=?1 AND state='QUEUED'",
-            params![row.id, now],
+            "UPDATE vod_queue SET state='STARTING', attempts=attempts+1, next_retry_at=NULL, message='작업 시작 중…', started_at=?2, finished_at=NULL, updated_at=?2 WHERE id=?1 AND state='QUEUED' AND (next_retry_at IS NULL OR next_retry_at <= ?3)",
+            params![row.id, now, now_cmp],
         )?;
         tx.commit()?;
         Ok((changed == 1).then_some(row))
+    }
+
+    fn next_retry_wait(&self) -> Duration {
+        let Ok(conn) = self.conn() else {
+            return WORKER_IDLE;
+        };
+        let next_ts: Option<String> = conn
+            .query_row(
+                "SELECT MIN(next_retry_at) FROM vod_queue WHERE state='QUEUED' AND next_retry_at IS NOT NULL",
+                [],
+                |row| row.get(0),
+            )
+            .optional()
+            .ok()
+            .flatten();
+        let Some(secs) = seconds_until_retry(next_ts.as_deref()) else {
+            return WORKER_IDLE;
+        };
+        if secs == 0 {
+            Duration::from_millis(200)
+        } else {
+            Duration::from_secs(secs).min(WORKER_IDLE)
+        }
+    }
+
+    fn try_schedule_auto_retry(
+        &self,
+        id: &str,
+        reason: &str,
+        status: Option<&VodJobStatus>,
+    ) -> Result<Option<(u32, u64)>> {
+        if !is_transient_vod_error(reason) {
+            return Ok(None);
+        }
+        let mut conn = self.conn()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let current: Option<(String, i64)> = tx
+            .query_row(
+                "SELECT state, auto_retries FROM vod_queue WHERE id=?1",
+                params![id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        let Some((state, retries)) = current else {
+            tx.commit()?;
+            return Ok(None);
+        };
+        let current_retries = retries.max(0) as u32;
+        if !matches!(state.as_str(), "STARTING" | "RUNNING") || current_retries >= MAX_AUTO_RETRIES
+        {
+            tx.commit()?;
+            return Ok(None);
+        }
+        let next_auto = current_retries + 1;
+        let backoff = auto_retry_backoff_secs(next_auto);
+        let retry_at = utc_after_secs(backoff);
+        let now = Utc::now().to_rfc3339();
+        let short_reason = truncate_chars(reason.trim(), 140);
+        let message = format!(
+            "일시적 오류로 자동 재시도 대기 ({next_auto}/{MAX_AUTO_RETRIES} · {backoff}초 후): {short_reason}"
+        );
+        let changed = if let Some(status) = status {
+            let (title, streamer) = status
+                .analysis
+                .as_ref()
+                .map(|a| (a.title.as_str(), a.streamer.as_str()))
+                .unwrap_or(("", ""));
+            tx.execute(
+                "UPDATE vod_queue SET platform=?2, state='QUEUED', auto_retries=?3, next_retry_at=?4, message=?5, title=CASE WHEN ?6='' THEN title ELSE ?6 END, streamer=CASE WHEN ?7='' THEN streamer ELSE ?7 END, started_at=NULL, finished_at=NULL, updated_at=?8 WHERE id=?1 AND state IN ('STARTING','RUNNING')",
+                params![
+                    id,
+                    status.platform.as_str(),
+                    next_auto as i64,
+                    retry_at,
+                    message,
+                    title,
+                    streamer,
+                    now
+                ],
+            )?
+        } else {
+            tx.execute(
+                "UPDATE vod_queue SET state='QUEUED', auto_retries=?2, next_retry_at=?3, message=?4, started_at=NULL, finished_at=NULL, updated_at=?5 WHERE id=?1 AND state IN ('STARTING','RUNNING')",
+                params![id, next_auto as i64, retry_at, message, now],
+            )?
+        };
+        tx.commit()?;
+        Ok((changed == 1).then_some((next_auto, backoff)))
     }
 
     fn mark_running(&self, id: &str) -> Result<()> {
@@ -556,7 +783,7 @@ impl VodQueueManager {
     fn fail_item(&self, id: &str, message: &str) -> Result<()> {
         let now = Utc::now().to_rfc3339();
         self.conn()?.execute(
-            "UPDATE vod_queue SET state='FAILED', message=?2, finished_at=?3, updated_at=?3 WHERE id=?1",
+            "UPDATE vod_queue SET state='FAILED', message=?2, next_retry_at=NULL, finished_at=?3, updated_at=?3 WHERE id=?1",
             params![id, message, now],
         )?;
         Ok(())
@@ -570,7 +797,7 @@ impl VodQueueManager {
             .map(|a| (a.title.as_str(), a.streamer.as_str()))
             .unwrap_or(("", ""));
         self.conn()?.execute(
-            "UPDATE vod_queue SET platform=?2, state=?3, message=?4, title=CASE WHEN ?5='' THEN title ELSE ?5 END, streamer=CASE WHEN ?6='' THEN streamer ELSE ?6 END, output_file=COALESCE(?7,output_file), finished_at=?8, updated_at=?8 WHERE id=?1",
+            "UPDATE vod_queue SET platform=?2, state=?3, message=?4, title=CASE WHEN ?5='' THEN title ELSE ?5 END, streamer=CASE WHEN ?6='' THEN streamer ELSE ?6 END, output_file=COALESCE(?7,output_file), next_retry_at=NULL, finished_at=?8, updated_at=?8 WHERE id=?1",
             params![
                 id,
                 status.platform.as_str(),
@@ -587,10 +814,14 @@ impl VodQueueManager {
 
     fn list_items_from_conn(conn: &Connection) -> Result<Vec<VodQueueItem>> {
         let mut stmt = conn.prepare(
-            r#"SELECT platform,id,vod_url,output_directory,state,attempts,message,title,streamer,output_file,created_at,started_at,finished_at,updated_at
+            r#"SELECT platform,id,vod_url,output_directory,state,attempts,message,title,streamer,output_file,created_at,started_at,finished_at,updated_at,sort_order,auto_retries,next_retry_at
                FROM vod_queue ORDER BY
-                 CASE state WHEN 'RUNNING' THEN 0 WHEN 'STARTING' THEN 0 WHEN 'CANCELLING' THEN 0 WHEN 'QUEUED' THEN 1 ELSE 2 END,
-                 created_at DESC LIMIT ?1"#,
+                 CASE state WHEN 'RUNNING' THEN 0 WHEN 'STARTING' THEN 0 WHEN 'CANCELLING' THEN 0 WHEN 'QUEUED' THEN 1 ELSE 2 END ASC,
+                 CASE WHEN state='QUEUED' THEN sort_order ELSE 0 END ASC,
+                 CASE WHEN state='QUEUED' THEN created_at ELSE '' END ASC,
+                 CASE WHEN state='QUEUED' THEN id ELSE '' END ASC,
+                 COALESCE(finished_at, updated_at, created_at) DESC
+               LIMIT ?1"#,
         )?;
         stmt.query_map(params![QUEUE_LIMIT as i64], queue_item_from_row)?
             .collect::<rusqlite::Result<Vec<_>>>()
@@ -600,7 +831,7 @@ impl VodQueueManager {
     fn item(&self, id: &str) -> Result<Option<VodQueueItem>> {
         let conn = self.conn()?;
         conn.query_row(
-            r#"SELECT platform,id,vod_url,output_directory,state,attempts,message,title,streamer,output_file,created_at,started_at,finished_at,updated_at
+            r#"SELECT platform,id,vod_url,output_directory,state,attempts,message,title,streamer,output_file,created_at,started_at,finished_at,updated_at,sort_order,auto_retries,next_retry_at
                FROM vod_queue WHERE id=?1"#,
             params![id],
             queue_item_from_row,
@@ -608,6 +839,150 @@ impl VodQueueManager {
         .optional()
         .map_err(Into::into)
     }
+}
+
+fn next_sort_order(tx: &Transaction<'_>) -> Result<i64> {
+    let next: i64 = tx.query_row(
+        "SELECT COALESCE(MAX(sort_order), 0) + 1 FROM vod_queue WHERE state='QUEUED'",
+        [],
+        |row| row.get(0),
+    )?;
+    Ok(next)
+}
+
+fn utc_now_secs() -> String {
+    Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true)
+}
+
+fn utc_after_secs(secs: u64) -> String {
+    (Utc::now() + chrono::Duration::seconds(secs as i64)).to_rfc3339_opts(SecondsFormat::Secs, true)
+}
+
+pub fn auto_retry_backoff_secs(attempt: u32) -> u64 {
+    15u64
+        .saturating_mul(1u64 << attempt.saturating_sub(1).min(4))
+        .min(300)
+}
+
+pub fn seconds_until_retry(next_retry_at: Option<&str>) -> Option<u64> {
+    let dt = DateTime::parse_from_rfc3339(next_retry_at?.trim()).ok()?;
+    let diff = (dt.with_timezone(&Utc) - Utc::now()).num_seconds();
+    Some(diff.max(0) as u64)
+}
+
+fn contains_token(haystack: &str, token: &str) -> bool {
+    let bytes = haystack.as_bytes();
+    let token_len = token.len();
+    let mut start = 0usize;
+    while let Some(offset) = haystack[start..].find(token) {
+        let idx = start + offset;
+        let end = idx + token_len;
+        let left_ok = idx == 0 || !bytes[idx - 1].is_ascii_alphanumeric();
+        let right_ok = end == bytes.len() || !bytes[end].is_ascii_alphanumeric();
+        if left_ok && right_ok {
+            return true;
+        }
+        start = idx + 1;
+    }
+    false
+}
+
+fn truncate_chars(value: &str, max_chars: usize) -> String {
+    let mut chars = value.chars();
+    let truncated: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{truncated}…")
+    } else {
+        truncated
+    }
+}
+
+pub fn is_transient_vod_error(message: &str) -> bool {
+    let lower = message.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return false;
+    }
+    const PERMANENT_SUBSTRINGS: &[&str] = &[
+        "unauthorized",
+        "forbidden",
+        "login",
+        "cookie",
+        "password",
+        "private",
+        "subscriber",
+        "adult",
+        "not found",
+        "deleted",
+        "invalid url",
+        "unsupported",
+        "no space left",
+        "disk full",
+        "insufficient space",
+        "permission denied",
+        "access denied",
+        "executable not found",
+        "cancel",
+        "비밀번호",
+        "로그인",
+        "인증",
+        "쿠키",
+        "비공개",
+        "성인",
+        "구독",
+        "존재하지",
+        "찾을 수 없",
+        "삭제된",
+        "지원하지 않",
+        "올바르지 않",
+        "저장 공간이 부족",
+        "디스크 공간",
+        "권한",
+        "실행 파일",
+        "취소",
+    ];
+    if PERMANENT_SUBSTRINGS.iter().any(|p| lower.contains(p))
+        || ["401", "403", "404", "410"]
+            .iter()
+            .any(|code| contains_token(&lower, code))
+    {
+        return false;
+    }
+    const TRANSIENT_SUBSTRINGS: &[&str] = &[
+        "timed out",
+        "timeout",
+        "connection reset",
+        "connection refused",
+        "connection closed",
+        "connection aborted",
+        "broken pipe",
+        "unexpected eof",
+        "incomplete message",
+        "dns error",
+        "failed to lookup",
+        "temporary failure",
+        "temporarily unavailable",
+        "service unavailable",
+        "bad gateway",
+        "gateway timeout",
+        "too many requests",
+        "rate limit",
+        "try again",
+        "network unreachable",
+        "host unreachable",
+        "tls handshake",
+        "시간 초과",
+        "연결이 끊",
+        "연결 실패",
+        "일시적",
+        "네트워크 오류",
+        "서버 오류",
+    ];
+    TRANSIENT_SUBSTRINGS.iter().any(|t| lower.contains(t))
+        || [
+            "429", "500", "502", "503", "504", "520", "522", "524", "eof",
+        ]
+        .iter()
+        .any(|code| contains_token(&lower, code))
 }
 
 fn stored_platform(value: String) -> PlatformId {
@@ -633,6 +1008,9 @@ fn queue_item_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<VodQueueItem
         started_at: row.get(11)?,
         finished_at: row.get(12)?,
         updated_at: row.get(13)?,
+        sort_order: row.get(14)?,
+        auto_retries: row.get::<_, i64>(15)?.max(0) as u32,
+        next_retry_at: row.get(16)?,
     })
 }
 
@@ -839,6 +1217,9 @@ mod tests {
             started_at: None,
             finished_at: None,
             updated_at: String::new(),
+            sort_order: 0,
+            auto_retries: 0,
+            next_retry_at: None,
         };
         let status = VodJobStatus {
             running: true,
@@ -954,6 +1335,134 @@ mod tests {
                 .items
                 .iter()
                 .any(|item| item.vod_url.ends_with(kick_uuid))
+        );
+    }
+
+    #[tokio::test]
+    async fn reorder_pause_and_transient_auto_retry_backoff_work_end_to_end() {
+        let (_dir, queue) = queue();
+        let a = queue.enqueue(request("out")).await.unwrap();
+        let b = queue.enqueue(request("out")).await.unwrap();
+        let c = queue.enqueue(request("out")).await.unwrap();
+
+        // Initial FIFO order matches execution order: a, b, c.
+        let ids = |snap: &VodQueueSnapshot| -> Vec<String> {
+            snap.items.iter().map(|i| i.id.clone()).collect()
+        };
+        assert_eq!(
+            ids(&queue.snapshot().await.unwrap()),
+            vec![a.id.clone(), b.id.clone(), c.id.clone()]
+        );
+
+        // Move c to top -> c, a, b.
+        queue.reorder(&c.id, QueueMoveDirection::Top).await.unwrap();
+        assert_eq!(
+            ids(&queue.snapshot().await.unwrap()),
+            vec![c.id.clone(), a.id.clone(), b.id.clone()]
+        );
+
+        // Move b up -> c, b, a.
+        queue.reorder(&b.id, QueueMoveDirection::Up).await.unwrap();
+        assert_eq!(
+            ids(&queue.snapshot().await.unwrap()),
+            vec![c.id.clone(), b.id.clone(), a.id.clone()]
+        );
+
+        // Move c down -> b, c, a.
+        queue
+            .reorder(&c.id, QueueMoveDirection::Down)
+            .await
+            .unwrap();
+        assert_eq!(
+            ids(&queue.snapshot().await.unwrap()),
+            vec![b.id.clone(), c.id.clone(), a.id.clone()]
+        );
+
+        // Pause / resume toggles snapshot state cleanly.
+        assert!(!queue.is_paused());
+        let paused_snap = queue.set_paused(true).await.unwrap();
+        assert!(paused_snap.paused);
+        assert!(queue.is_paused());
+        let resumed_snap = queue.set_paused(false).await.unwrap();
+        assert!(!resumed_snap.paused);
+
+        // Claim respects reordered sort_order: b is claimed first.
+        let claimed = queue.claim_next().unwrap().unwrap();
+        assert_eq!(claimed.id, b.id);
+        // Reordering non-QUEUED item is rejected.
+        assert!(queue.reorder(&b.id, QueueMoveDirection::Top).await.is_err());
+
+        // Transient error classifier rejects permanent errors & ID substrings, accepts transient network errors.
+        assert!(is_transient_vod_error(
+            "HTTP Error 503: Service Unavailable"
+        ));
+        assert!(is_transient_vod_error(
+            "yt-dlp failed: Connection timed out"
+        ));
+        assert!(is_transient_vod_error("네트워크 오류가 발생했습니다"));
+        assert!(!is_transient_vod_error("HTTP Error 403: Forbidden"));
+        assert!(!is_transient_vod_error(
+            "로그인 쿠키가 필요합니다 (HTTP 500)"
+        ));
+        assert!(!is_transient_vod_error(
+            "https://vod.sooplive.com/player/1500399 failed"
+        ));
+        assert_eq!(auto_retry_backoff_secs(1), 15);
+        assert_eq!(auto_retry_backoff_secs(2), 30);
+        assert_eq!(auto_retry_backoff_secs(3), 60);
+
+        // Scheduling auto-retry returns b to QUEUED with future next_retry_at so claim_next skips b and picks c.
+        let sched = queue
+            .try_schedule_auto_retry(&b.id, "Connection reset by peer", None)
+            .unwrap();
+        assert_eq!(sched, Some((1, 15)));
+        let b_row = queue.item(&b.id).unwrap().unwrap();
+        assert_eq!(b_row.state, "QUEUED");
+        assert_eq!(b_row.auto_retries, 1);
+        assert!(b_row.next_retry_at.is_some());
+
+        let next_claimed = queue.claim_next().unwrap().unwrap();
+        assert_eq!(next_claimed.id, c.id);
+
+        // Manual retry on backoff-waiting QUEUED item clears next_retry_at immediately.
+        queue.retry(&b.id).await.unwrap();
+        let b_ready = queue.item(&b.id).unwrap().unwrap();
+        assert!(b_ready.next_retry_at.is_none());
+        assert_eq!(b_ready.auto_retries, 0);
+        // Now b is immediately claimable before a (preserved sort_order).
+        let claimed_b_again = queue.claim_next().unwrap().unwrap();
+        assert_eq!(claimed_b_again.id, b.id);
+
+        // Cancelled/CANCELLING items are never resurrected by try_schedule_auto_retry.
+        queue
+            .conn()
+            .unwrap()
+            .execute(
+                "UPDATE vod_queue SET state='CANCELLING' WHERE id=?1",
+                params![b.id],
+            )
+            .unwrap();
+        assert_eq!(
+            queue
+                .try_schedule_auto_retry(&b.id, "HTTP 503 Service Unavailable", None)
+                .unwrap(),
+            None
+        );
+
+        // Exhausting MAX_AUTO_RETRIES prevents further auto-rescheduling.
+        queue
+            .conn()
+            .unwrap()
+            .execute(
+                "UPDATE vod_queue SET state='RUNNING', auto_retries=?2 WHERE id=?1",
+                params![c.id, MAX_AUTO_RETRIES as i64],
+            )
+            .unwrap();
+        assert_eq!(
+            queue
+                .try_schedule_auto_retry(&c.id, "Connection timed out", None)
+                .unwrap(),
+            None
         );
     }
 }

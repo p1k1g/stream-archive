@@ -273,21 +273,28 @@ pub(super) async fn desktop_snapshot(core: &StreamArchiveCore) -> Result<Desktop
     let queue = core.queue_snapshot().await.map_err(|e| e.to_string())?;
     let remux_active = core.active_remux_count();
     let watch_label = if live.running { "실행 중" } else { "중지" };
+    let queue_label = if queue.paused && queue.queued_count > 0 {
+        format!("대기 {}개(일시정지)", queue.queued_count)
+    } else if queue.paused {
+        "대기 0개(일시정지)".to_string()
+    } else {
+        format!("대기 {}개", queue.queued_count)
+    };
     let summary = if remux_active > 0 {
         format!(
-            "녹화 {}개 / Remux {}개 / 다운로드 {}개 / 대기 {}개 / 감시 {}",
+            "녹화 {}개 / Remux {}개 / 다운로드 {}개 / {} / 감시 {}",
             live.recording_count,
             remux_active,
             usize::from(vod.running),
-            queue.queued_count,
+            queue_label,
             watch_label
         )
     } else {
         format!(
-            "녹화 {}개 / 다운로드 {}개 / 대기 {}개 / 감시 {}",
+            "녹화 {}개 / 다운로드 {}개 / {} / 감시 {}",
             live.recording_count,
             usize::from(vod.running),
-            queue.queued_count,
+            queue_label,
             watch_label
         )
     };

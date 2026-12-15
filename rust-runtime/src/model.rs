@@ -295,6 +295,14 @@ impl Default for VodJobStatus {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QueueMoveDirection {
+    Top,
+    Up,
+    Down,
+}
+
 #[derive(Debug, Clone, Serialize, Default)]
 pub struct VodQueueItem {
     pub platform: PlatformId,
@@ -314,12 +322,16 @@ pub struct VodQueueItem {
     pub started_at: Option<String>,
     pub finished_at: Option<String>,
     pub updated_at: String,
+    pub sort_order: i64,
+    pub auto_retries: u32,
+    pub next_retry_at: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Default)]
 pub struct VodQueueSnapshot {
     pub active_id: Option<String>,
     pub queued_count: usize,
+    pub paused: bool,
     pub items: Vec<VodQueueItem>,
 }
 

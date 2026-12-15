@@ -12,7 +12,7 @@ use crate::{
 };
 use stream_archive_server::{
     history_service::{HistoryEntryKind, HistoryFilter},
-    model::{HistoryResponse, VodJobStatus, VodQueueSnapshot},
+    model::{HistoryResponse, QueueMoveDirection, VodJobStatus, VodQueueSnapshot},
 };
 
 impl AppController {
@@ -200,6 +200,28 @@ impl AppController {
         self.state.queue_busy = true;
         self.state.queue_message = "실패·중단 항목을 재시도 대기열에 등록하는 중...".into();
         let _ = self.sender.send(Request::QueueRetryFailed);
+    }
+
+    pub fn queue_toggle_pause(&mut self) {
+        if self.state.queue_busy {
+            return;
+        }
+        let next_paused = !self.state.queue_paused;
+        self.state.queue_busy = true;
+        self.state.queue_message = if next_paused {
+            "대기열을 일시정지하는 중...".into()
+        } else {
+            "대기열을 재개하는 중...".into()
+        };
+        let _ = self.sender.send(Request::QueueSetPaused(next_paused));
+    }
+
+    pub fn queue_reorder(&mut self, id: String, direction: QueueMoveDirection) {
+        if self.state.queue_busy {
+            return;
+        }
+        self.state.queue_busy = true;
+        let _ = self.sender.send(Request::QueueReorder { id, direction });
     }
 
     pub fn queue_toggle_expand(&mut self, id: &str) {
@@ -460,6 +482,7 @@ impl AppController {
 
     pub(super) fn render_queue(&mut self, snapshot: VodQueueSnapshot) {
         let view = queue_adapter::view(snapshot);
+        self.state.queue_paused = view.paused;
         self.state.queue_active_count = view.active;
         self.state.queue_queued_count = view.queued;
         self.state.queue_completed_count = view.completed;
@@ -489,6 +512,11 @@ impl AppController {
                 can_cancel: row.can_cancel,
                 can_retry: row.can_retry,
                 can_remove: row.can_remove,
+                queue_position: row.queue_position,
+                can_move_up: row.can_move_up,
+                can_move_down: row.can_move_down,
+                waiting_auto_retry: row.waiting_auto_retry,
+                auto_retry_label: row.auto_retry_label,
             })
             .collect();
         if !self.state.expanded_queue_id.is_empty()
