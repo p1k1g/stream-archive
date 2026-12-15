@@ -11,6 +11,40 @@ use gpui_kit::{
 };
 use stream_archive_server::model::QueueMoveDirection;
 
+struct ReorderControl {
+    id_prefix: &'static str,
+    label: &'static str,
+    direction: QueueMoveDirection,
+    ghost: bool,
+    enabled: bool,
+}
+
+fn queue_reorder_button(
+    idx: usize,
+    row_id: &str,
+    control: ReorderControl,
+    busy: bool,
+    cx: &mut Context<MainView>,
+) -> Button {
+    let target_id = row_id.to_string();
+    let button = Button::new((control.id_prefix, idx));
+    let button = if control.ghost {
+        button.ghost()
+    } else {
+        button.outline()
+    };
+    button
+        .xsmall()
+        .disabled(busy || !control.enabled)
+        .label(control.label)
+        .on_click(cx.listener(move |this, _, _, cx| {
+            let id = target_id.clone();
+            this.controller
+                .update(cx, |c, _| c.queue_reorder(id, control.direction));
+            cx.notify();
+        }))
+}
+
 pub fn render_queue_page(view: &MainView, cx: &mut Context<MainView>) -> Div {
     let state = view.controller.read(cx).state.clone();
     let mut page = div().flex().flex_col().gap(px(12.0)).w_full();
@@ -143,9 +177,6 @@ pub fn render_queue_page(view: &MainView, cx: &mut Context<MainView>) -> Div {
     for (idx, row) in state.queue_rows.iter().enumerate() {
         let expanded = state.expanded_queue_id == row.id;
         let toggle_id = row.id.clone();
-        let top_id = row.id.clone();
-        let up_id = row.id.clone();
-        let down_id = row.id.clone();
         let cancel_id = row.id.clone();
         let retry_id = row.id.clone();
         let remove_id = row.id.clone();
@@ -159,46 +190,37 @@ pub fn render_queue_page(view: &MainView, cx: &mut Context<MainView>) -> Div {
 
         let mut actions = div().flex().items_center().gap(px(5.0)).flex_shrink_0();
         if row.can_move_up || row.can_move_down {
-            actions = actions
-                .child(
-                    Button::new(("q-top", idx))
-                        .ghost()
-                        .xsmall()
-                        .disabled(state.queue_busy || !row.can_move_up)
-                        .label("맨 위")
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            let id = top_id.clone();
-                            this.controller
-                                .update(cx, |c, _| c.queue_reorder(id, QueueMoveDirection::Top));
-                            cx.notify();
-                        })),
-                )
-                .child(
-                    Button::new(("q-up", idx))
-                        .outline()
-                        .xsmall()
-                        .disabled(state.queue_busy || !row.can_move_up)
-                        .label("▲")
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            let id = up_id.clone();
-                            this.controller
-                                .update(cx, |c, _| c.queue_reorder(id, QueueMoveDirection::Up));
-                            cx.notify();
-                        })),
-                )
-                .child(
-                    Button::new(("q-down", idx))
-                        .outline()
-                        .xsmall()
-                        .disabled(state.queue_busy || !row.can_move_down)
-                        .label("▼")
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            let id = down_id.clone();
-                            this.controller
-                                .update(cx, |c, _| c.queue_reorder(id, QueueMoveDirection::Down));
-                            cx.notify();
-                        })),
-                );
+            for control in [
+                ReorderControl {
+                    id_prefix: "q-top",
+                    label: "맨 위",
+                    direction: QueueMoveDirection::Top,
+                    ghost: true,
+                    enabled: row.can_move_up,
+                },
+                ReorderControl {
+                    id_prefix: "q-up",
+                    label: "▲",
+                    direction: QueueMoveDirection::Up,
+                    ghost: false,
+                    enabled: row.can_move_up,
+                },
+                ReorderControl {
+                    id_prefix: "q-down",
+                    label: "▼",
+                    direction: QueueMoveDirection::Down,
+                    ghost: false,
+                    enabled: row.can_move_down,
+                },
+            ] {
+                actions = actions.child(queue_reorder_button(
+                    idx,
+                    &row.id,
+                    control,
+                    state.queue_busy,
+                    cx,
+                ));
+            }
         }
         if let Some(play_path) = play_path {
             actions = actions.child(
