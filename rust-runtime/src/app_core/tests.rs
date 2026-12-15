@@ -735,3 +735,195 @@ fn window_bounds_round_trip_validates_and_preserves_first_run_flag() {
         assert!(core.save_window_bounds(bad).is_err());
     }
 }
+
+#[tokio::test]
+async fn history_delete_and_clear_failed_enforce_active_and_media_file_guards() {
+    use crate::model::{LiveHistoryItem, VodJobStatus};
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path().join("stream-archive.db")).unwrap();
+    let core = StreamArchiveCore::assemble(dir.path().to_path_buf(), store.clone()).unwrap();
+
+    let media_delete = dir.path().join("delete_me.mp4");
+    let media_keep = dir.path().join("keep_me.mp4");
+    let media_shared = dir.path().join("shared.mp4");
+    let non_media = dir.path().join("important.txt");
+    for path in [&media_delete, &media_keep, &media_shared, &non_media] {
+        std::fs::write(path, b"payload").unwrap();
+    }
+
+    let make_live = |id: &str, file: Option<&Path>, started: &str| LiveHistoryItem {
+        id: id.into(),
+        platform: PlatformId::Soop,
+        account: "acc".into(),
+        channel_name: "chan".into(),
+        bno: Some("1".into()),
+        title: Some(id.into()),
+        file_path: file.map(|p| p.display().to_string()),
+        started_at: started.into(),
+        ended_at: None,
+        duration_seconds: 0,
+        size_bytes: 0,
+        reason: None,
+        status: "RECORDING".into(),
+    };
+
+    // Active LIVE recording cannot be deleted.
+    let active_live = make_live("live-active", Some(&media_keep), "2026-09-08T01:00:00Z");
+    store.start_live(&active_live).unwrap();
+    assert!(
+        core.delete_history_entry(HistoryEntryKind::Live, "live-active", true)
+            .await
+            .is_err()
+    );
+    assert!(media_keep.is_file());
+
+    // Non-media file extension blocks delete_file=true and leaves DB row & file intact.
+    let bad_ext = make_live("live-bad-ext", Some(&non_media), "2026-09-08T01:10:00Z");
+    store.start_live(&bad_ext).unwrap();
+    store
+        .finish_live(
+            "live-bad-ext",
+            "2026-09-08T01:20:00Z",
+            600,
+            7,
+            "OK",
+            "COMPLETED",
+        )
+        .unwrap();
+    assert!(
+        core.delete_history_entry(HistoryEntryKind::Live, "live-bad-ext", true)
+            .await
+            .is_err()
+    );
+    assert!(non_media.is_file());
+    assert!(
+        store
+            .history_entry_state(HistoryEntryKind::Live, "live-bad-ext")
+            .unwrap()
+            .is_some()
+    );
+
+    // Record-only delete keeps media file on disk.
+    let keep_row = make_live("live-keep-file", Some(&media_keep), "2026-09-08T02:00:00Z");
+    store.start_live(&keep_row).unwrap();
+    store
+        .finish_live(
+            "live-keep-file",
+            "2026-09-08T02:10:00Z",
+            600,
+            7,
+            "OK",
+            "COMPLETED",
+        )
+        .unwrap();
+    let keep_res = core
+        .delete_history_entry(HistoryEntryKind::Live, "live-keep-file", false)
+        .await
+        .unwrap();
+    assert!(keep_res.deleted_record && !keep_res.deleted_file);
+    assert!(media_keep.is_file());
+
+    // Record + file delete removes both when unreferenced.
+    let del_row = make_live("live-del-file", Some(&media_delete), "2026-09-08T03:00:00Z");
+    store.start_live(&del_row).unwrap();
+    store
+        .finish_live(
+            "live-del-file",
+            "2026-09-08T03:10:00Z",
+            600,
+            7,
+            "OK",
+            "COMPLETED",
+        )
+        .unwrap();
+    let del_res = core
+        .delete_history_entry(HistoryEntryKind::Live, "live-del-file", true)
+        .await
+        .unwrap();
+    assert!(del_res.deleted_record && del_res.deleted_file);
+    assert!(!media_delete.exists());
+
+    // Shared media file referenced by another row is preserved with warning.
+    for id in ["live-shared-1", "live-shared-2"] {
+        let row = make_live(id, Some(&media_shared), "2026-09-08T04:00:00Z");
+        store.start_live(&row).unwrap();
+        store
+            .finish_live(id, "2026-09-08T04:10:00Z", 600, 7, "OK", "COMPLETED")
+            .unwrap();
+    }
+    let shared_res = core
+        .delete_history_entry(HistoryEntryKind::Live, "live-shared-1", true)
+        .await
+        .unwrap();
+    assert!(shared_res.deleted_record && !shared_res.deleted_file);
+    assert!(shared_res.file_warning.is_some());
+    assert!(media_shared.is_file());
+
+    // Failed/interrupted clear respects scope and preserves completed + active rows.
+    let failed_live = make_live("live-failed", Some(&media_keep), "2026-09-08T05:00:00Z");
+    store.start_live(&failed_live).unwrap();
+    store
+        .finish_live(
+            "live-failed",
+            "2026-09-08T05:01:00Z",
+            60,
+            0,
+            "ERR",
+            "FAILED",
+        )
+        .unwrap();
+    store
+        .upsert_vod(&VodJobStatus {
+            job_id: Some("vod-active".into()),
+            state: "DOWNLOADING".into(),
+            started_at: Some("2026-09-08T06:00:00Z".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    store
+        .upsert_vod(&VodJobStatus {
+            job_id: Some("vod-failed".into()),
+            state: "FAILED".into(),
+            started_at: Some("2026-09-08T06:10:00Z".into()),
+            finished_at: Some("2026-09-08T06:11:00Z".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    store
+        .upsert_vod(&VodJobStatus {
+            job_id: Some("vod-done".into()),
+            state: "COMPLETED".into(),
+            started_at: Some("2026-09-08T06:20:00Z".into()),
+            finished_at: Some("2026-09-08T06:21:00Z".into()),
+            ..Default::default()
+        })
+        .unwrap();
+
+    assert!(
+        core.delete_history_entry(HistoryEntryKind::Vod, "vod-active", false)
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        core.clear_failed_history(Some(HistoryEntryKind::Live))
+            .await
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        core.clear_failed_history(Some(HistoryEntryKind::Vod))
+            .await
+            .unwrap(),
+        1
+    );
+    // Bulk clear never touches disk files or active/completed entries.
+    assert!(media_keep.is_file());
+    let remaining = core.history(&HistoryFilter::default()).unwrap();
+    assert!(remaining.live.iter().any(|r| r.id == "live-active"));
+    assert!(remaining.live.iter().any(|r| r.id == "live-shared-2"));
+    assert!(!remaining.live.iter().any(|r| r.id == "live-failed"));
+    assert!(remaining.vod.iter().any(|r| r.id == "vod-active"));
+    assert!(remaining.vod.iter().any(|r| r.id == "vod-done"));
+    assert!(!remaining.vod.iter().any(|r| r.id == "vod-failed"));
+}

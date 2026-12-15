@@ -4,11 +4,14 @@ use super::AppController;
 use crate::{
     core_worker::Request,
     history_adapter, queue_adapter,
-    state::{HistoryCalendarDay, HistoryDisplayRow, QueueDisplayRow, VodPartRow, VodQualityRow},
+    state::{
+        HistoryCalendarDay, HistoryDeleteConfirm, HistoryDisplayRow, QueueDisplayRow, VodPartRow,
+        VodQualityRow,
+    },
     vod_adapter::{self, AnalysisSync},
 };
 use stream_archive_server::{
-    history_service::HistoryFilter,
+    history_service::{HistoryEntryKind, HistoryFilter},
     model::{HistoryResponse, VodJobStatus, VodQueueSnapshot},
 };
 
@@ -279,14 +282,9 @@ impl AppController {
         self.refresh_history();
     }
 
-    pub fn refresh_history(&mut self) {
-        if self.state.history_busy {
-            self.history_refresh_queued = true;
-            return;
-        }
-        self.history_refresh_queued = false;
+    fn current_history_filter(&self) -> HistoryFilter {
         let limit = self.state.history_limit.trim().parse::<usize>().ok();
-        let filter = HistoryFilter {
+        HistoryFilter {
             q: (!self.state.history_search.trim().is_empty())
                 .then(|| self.state.history_search.trim().to_string()),
             status: (!self.state.history_status.trim().is_empty())
@@ -296,10 +294,91 @@ impl AppController {
             to: (!self.state.history_to_date.trim().is_empty())
                 .then(|| self.state.history_to_date.trim().to_string()),
             limit,
-        };
+        }
+    }
+
+    pub fn refresh_history(&mut self) {
+        if self.state.history_busy {
+            self.history_refresh_queued = true;
+            return;
+        }
+        self.history_refresh_queued = false;
+        let filter = self.current_history_filter();
         self.state.history_busy = true;
         self.state.history_message = "기록을 불러오는 중...".into();
         let _ = self.sender.send(Request::HistoryLoad {
+            filter,
+            view: self.state.history_view.clone(),
+        });
+    }
+
+    pub fn prompt_delete_history(&mut self, kind: String, id: String, title: String, file: String) {
+        if self.state.history_busy || id.trim().is_empty() {
+            return;
+        }
+        self.state.history_delete_confirm = Some(HistoryDeleteConfirm {
+            kind,
+            id,
+            title,
+            file,
+            delete_file: false,
+        });
+    }
+
+    pub fn set_delete_history_file(&mut self, checked: bool) {
+        if let Some(prompt) = self.state.history_delete_confirm.as_mut() {
+            prompt.delete_file = checked && !prompt.file.is_empty();
+        }
+    }
+
+    pub fn cancel_delete_history(&mut self) {
+        self.state.history_delete_confirm = None;
+    }
+
+    pub fn confirm_delete_history(&mut self) {
+        if self.state.history_busy {
+            return;
+        }
+        let Some(prompt) = self.state.history_delete_confirm.take() else {
+            return;
+        };
+        let kind = if prompt.kind.eq_ignore_ascii_case("VOD") {
+            HistoryEntryKind::Vod
+        } else {
+            HistoryEntryKind::Live
+        };
+        let filter = self.current_history_filter();
+        self.history_refresh_queued = false;
+        self.state.history_busy = true;
+        self.state.history_message = if prompt.delete_file {
+            "기록과 미디어 파일을 삭제하는 중...".into()
+        } else {
+            "기록을 삭제하는 중...".into()
+        };
+        let _ = self.sender.send(Request::HistoryDelete {
+            kind,
+            id: prompt.id,
+            delete_file: prompt.delete_file,
+            filter,
+            view: self.state.history_view.clone(),
+        });
+    }
+
+    pub fn clear_failed_history(&mut self) {
+        if self.state.history_busy {
+            return;
+        }
+        let scope = match self.state.history_view.as_str() {
+            "LIVE" => Some(HistoryEntryKind::Live),
+            "VOD" => Some(HistoryEntryKind::Vod),
+            _ => None,
+        };
+        let filter = self.current_history_filter();
+        self.history_refresh_queued = false;
+        self.state.history_busy = true;
+        self.state.history_message = "실패·중단 기록을 정리하는 중...".into();
+        let _ = self.sender.send(Request::HistoryClearFailed {
+            scope,
             filter,
             view: self.state.history_view.clone(),
         });
@@ -427,6 +506,7 @@ impl AppController {
         self.state.history_rows = history_adapter::rows(history, view)
             .into_iter()
             .map(|row| HistoryDisplayRow {
+                id: row.id,
                 kind: row.kind,
                 platform: row.platform,
                 title: row.title,
@@ -437,6 +517,7 @@ impl AppController {
                 timing: row.timing,
                 file: row.file,
                 meta: row.meta,
+                can_delete: row.can_delete,
             })
             .collect();
     }

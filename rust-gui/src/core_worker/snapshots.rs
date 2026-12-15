@@ -261,23 +261,47 @@ pub(super) fn save_channels(
     }
 }
 
-pub(super) async fn desktop_snapshot(core: &StreamArchiveCore) -> Result<(String, bool), String> {
+pub(super) struct DesktopSnapshot {
+    pub summary: String,
+    pub active: bool,
+    pub remux_active: usize,
+}
+
+pub(super) async fn desktop_snapshot(core: &StreamArchiveCore) -> Result<DesktopSnapshot, String> {
     let live = core.watcher_status().await.map_err(|e| e.to_string())?;
     let vod = core.local_vod_status().await;
     let queue = core.queue_snapshot().await.map_err(|e| e.to_string())?;
-    let summary = format!(
-        "녹화 {}개 / 다운로드 {}개 / 대기 {}개 / 감시 {}",
-        live.recording_count,
-        usize::from(vod.running),
-        queue.queued_count,
-        if live.running { "실행 중" } else { "중지" }
-    );
+    let remux_active = core.active_remux_count();
+    let watch_label = if live.running { "실행 중" } else { "중지" };
+    let summary = if remux_active > 0 {
+        format!(
+            "녹화 {}개 / Remux {}개 / 다운로드 {}개 / 대기 {}개 / 감시 {}",
+            live.recording_count,
+            remux_active,
+            usize::from(vod.running),
+            queue.queued_count,
+            watch_label
+        )
+    } else {
+        format!(
+            "녹화 {}개 / 다운로드 {}개 / 대기 {}개 / 감시 {}",
+            live.recording_count,
+            usize::from(vod.running),
+            queue.queued_count,
+            watch_label
+        )
+    };
     let active = live.running
         || live.recording_count > 0
+        || remux_active > 0
         || vod.running
         || queue.active_id.is_some()
         || queue.queued_count > 0;
-    Ok((summary, active))
+    Ok(DesktopSnapshot {
+        summary,
+        active,
+        remux_active,
+    })
 }
 
 pub fn localized_setting_description<'a>(key: &str, fallback: &'a str) -> &'a str {

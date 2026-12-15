@@ -834,7 +834,21 @@ impl MainView {
                         state.live_recording_count,
                         state.queue_active_count,
                         state.queue_queued_count
-                    )),
+                    ))
+                    .when(state.remux_active_count > 0, |el| {
+                        el.child(
+                            div()
+                                .px(px(6.0))
+                                .py(px(1.0))
+                                .rounded(px(4.0))
+                                .bg(rgb(WARN_BG))
+                                .border_1()
+                                .border_color(rgb(WARN_BORDER))
+                                .text_color(rgb(WARN_FG))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(format!("Remux {} 진행 중", state.remux_active_count)),
+                        )
+                    }),
             )
             .child(
                 div()
@@ -1060,9 +1074,9 @@ impl MainView {
                 "Stream Archive 종료",
                 TEXT_PRIMARY,
                 if busy {
-                    "진행 중인 녹화·다운로드·감시 작업을 안전하게 정리하고 종료하는 중입니다..."
+                    "진행 중인 녹화·Remux·다운로드·감시 작업을 안전하게 정리하고 종료하는 중입니다..."
                 } else {
-                    "녹화·다운로드·채널 감시 또는 대기 중인 Queue가 진행 중입니다. 현재 앱의 작업을 안전하게 정리하고 종료할까요?"
+                    "녹화·Remux·다운로드·채널 감시 또는 대기 중인 Queue가 진행 중입니다. 현재 앱의 작업을 안전하게 정리하고 종료할까요?"
                 },
             )
             .when(!state.exit_confirm_error.is_empty(), |el| {
@@ -1134,6 +1148,72 @@ impl MainView {
                             .label("복원 실행")
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.controller.update(cx, |c, _| c.confirm_restore());
+                                cx.notify();
+                            })),
+                    ),
+            ),
+        )
+    }
+
+    fn render_history_delete_modal(
+        &self,
+        prompt: &crate::state::HistoryDeleteConfirm,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let has_file = !prompt.file.is_empty();
+        let delete_file = prompt.delete_file && has_file;
+        modal_backdrop(
+            "history-delete-modal-backdrop",
+            modal_shell(
+                460.0,
+                if delete_file { ERR_BORDER } else { WARN_BORDER },
+                "기록을 삭제할까요?",
+                if delete_file { ERR_FG } else { TEXT_PRIMARY },
+                format!("[{}] {}", prompt.kind, prompt.title),
+            )
+            .when(has_file, |el| {
+                el.child(
+                    div()
+                        .text_size(px(11.0))
+                        .text_color(rgb(TEXT_MUTED))
+                        .truncate()
+                        .child(prompt.file.clone()),
+                )
+                .child(
+                    Checkbox::new("history-delete-file-cb")
+                        .checked(delete_file)
+                        .label("디스크의 미디어 파일도 함께 삭제 (복구 불가)")
+                        .on_click(cx.listener(|this, checked, _, cx| {
+                            this.controller
+                                .update(cx, |c, _| c.set_delete_history_file(*checked));
+                            cx.notify();
+                        })),
+                )
+            })
+            .child(
+                modal_actions(false)
+                    .child(
+                        Button::new("history-delete-cancel-btn")
+                            .ghost()
+                            .small()
+                            .label("취소")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.controller.update(cx, |c, _| c.cancel_delete_history());
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("history-delete-confirm-btn")
+                            .danger()
+                            .small()
+                            .label(if delete_file {
+                                "기록 및 파일 삭제"
+                            } else {
+                                "기록 삭제"
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.controller
+                                    .update(cx, |c, _| c.confirm_delete_history());
                                 cx.notify();
                             })),
                     ),
@@ -1313,6 +1393,9 @@ impl Render for MainView {
                     } else if s.restore_confirm_file.is_some() {
                         this.controller.update(cx, |c, _| c.cancel_restore());
                         cx.notify();
+                    } else if s.history_delete_confirm.is_some() {
+                        this.controller.update(cx, |c, _| c.cancel_delete_history());
+                        cx.notify();
                     } else if s.history_calendar_open {
                         this.controller
                             .update(cx, |c, _| c.state.history_calendar_open = false);
@@ -1325,7 +1408,8 @@ impl Render for MainView {
                     || s.exit_shutting_down
                     || s.close_dialog_visible
                     || s.password_prompt_target.is_some()
-                    || s.restore_confirm_file.is_some();
+                    || s.restore_confirm_file.is_some()
+                    || s.history_delete_confirm.is_some();
                 if modal_open {
                     return;
                 }
@@ -1402,6 +1486,8 @@ impl Render for MainView {
             root = root.child(self.render_password_modal(cx));
         } else if let Some(file_name) = state.restore_confirm_file.as_deref() {
             root = root.child(self.render_restore_modal(file_name, cx));
+        } else if let Some(prompt) = state.history_delete_confirm.as_ref() {
+            root = root.child(self.render_history_delete_modal(prompt, cx));
         }
 
         root

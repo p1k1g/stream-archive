@@ -1,5 +1,8 @@
 use crate::{
     backend::{HIDDEN_SETTING_KEYS, SAFE_SETTING_KEYS},
+    history_service::{
+        HistoryEntryKind, escape_sql_like, is_active_live_state, is_active_vod_state,
+    },
     model::{Channel, LiveHistoryItem, VodJobStatus},
     primary_config::VOD_TOOL_KEYS,
     support::platform::PlatformId,
@@ -10,7 +13,7 @@ use rusqlite::{
     Connection, OpenFlags, OptionalExtension, TransactionBehavior, backup::Backup, params,
 };
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashSet},
     env, fs,
     path::{Path, PathBuf},
     sync::{
@@ -116,6 +119,12 @@ pub struct Store {
 pub struct StorePreflightSettings {
     pub values: BTreeMap<String, String>,
     pub configured_secrets: BTreeMap<String, bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredHistoryEntry {
+    pub file_path: Option<String>,
+    pub active: bool,
 }
 
 pub fn init_global(store: Store) -> Result<()> {
@@ -871,6 +880,172 @@ impl Store {
             params![id, file_path, size_bytes as i64],
         )?;
         Ok(())
+    }
+
+    pub fn history_entry_state(
+        &self,
+        kind: HistoryEntryKind,
+        id: &str,
+    ) -> Result<Option<StoredHistoryEntry>> {
+        let conn = self.conn()?;
+        match kind {
+            HistoryEntryKind::Live => conn
+                .query_row(
+                    "SELECT COALESCE(status, 'UNKNOWN'), ended_at, file_path FROM live_recordings WHERE id=?1",
+                    [id],
+                    |row| {
+                        let status: String = row.get(0)?;
+                        let ended_at: Option<String> = row.get(1)?;
+                        let file_path: Option<String> = row.get(2)?;
+                        Ok(StoredHistoryEntry {
+                            file_path,
+                            active: is_active_live_state(&status, ended_at.as_deref()),
+                        })
+                    },
+                )
+                .optional()
+                .map_err(Into::into),
+            HistoryEntryKind::Vod => conn
+                .query_row(
+                    "SELECT COALESCE(state, 'UNKNOWN'), output_file FROM vod_jobs WHERE id=?1",
+                    [id],
+                    |row| {
+                        let state: String = row.get(0)?;
+                        let output_file: Option<String> = row.get(1)?;
+                        Ok(StoredHistoryEntry {
+                            file_path: output_file,
+                            active: is_active_vod_state(&state),
+                        })
+                    },
+                )
+                .optional()
+                .map_err(Into::into),
+        }
+    }
+
+    pub fn other_history_references_file(
+        &self,
+        exclude_kind: HistoryEntryKind,
+        exclude_id: &str,
+        target: &Path,
+    ) -> Result<bool> {
+        let Some(file_name) = target.file_name().and_then(|name| name.to_str()) else {
+            return Ok(true);
+        };
+        let target_id = crate::file_publish::normalized_file_identity(target);
+        let suffix_pattern = escape_sql_like(&file_name.to_ascii_lowercase());
+        let conn = self.conn()?;
+
+        let check_table = |sql: &str, skip_id: &str| -> Result<bool> {
+            let mut stmt = conn.prepare(sql)?;
+            let mut rows = stmt.query(params![skip_id, suffix_pattern])?;
+            while let Some(row) = rows.next()? {
+                let candidate: String = row.get(0)?;
+                if crate::file_publish::normalized_file_identity(Path::new(&candidate)) == target_id
+                {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        };
+
+        let live_skip = if exclude_kind == HistoryEntryKind::Live {
+            exclude_id
+        } else {
+            ""
+        };
+        if check_table(
+            "SELECT file_path FROM live_recordings WHERE file_path IS NOT NULL AND file_path <> '' AND id <> ?1 AND LOWER(file_path) LIKE ?2 ESCAPE '\\'",
+            live_skip,
+        )? {
+            return Ok(true);
+        }
+
+        let vod_skip = if exclude_kind == HistoryEntryKind::Vod {
+            exclude_id
+        } else {
+            ""
+        };
+        check_table(
+            "SELECT output_file FROM vod_jobs WHERE output_file IS NOT NULL AND output_file <> '' AND id <> ?1 AND LOWER(output_file) LIKE ?2 ESCAPE '\\'",
+            vod_skip,
+        )
+    }
+
+    pub fn delete_history_entry(&self, kind: HistoryEntryKind, id: &str) -> Result<()> {
+        let mut conn = self.conn()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        match kind {
+            HistoryEntryKind::Live => {
+                let state: Option<(String, Option<String>)> = tx
+                    .query_row(
+                        "SELECT COALESCE(status, 'UNKNOWN'), ended_at FROM live_recordings WHERE id=?1",
+                        [id],
+                        |row| Ok((row.get(0)?, row.get(1)?)),
+                    )
+                    .optional()?;
+                let Some((status, ended_at)) = state else {
+                    anyhow::bail!("삭제할 LIVE 기록을 찾을 수 없습니다.");
+                };
+                if is_active_live_state(&status, ended_at.as_deref()) {
+                    anyhow::bail!("진행 중인 녹화 기록은 삭제할 수 없습니다.");
+                }
+                tx.execute("DELETE FROM live_recordings WHERE id=?1", [id])?;
+            }
+            HistoryEntryKind::Vod => {
+                let state: Option<String> = tx
+                    .query_row(
+                        "SELECT COALESCE(state, 'UNKNOWN') FROM vod_jobs WHERE id=?1",
+                        [id],
+                        |row| row.get(0),
+                    )
+                    .optional()?;
+                let Some(state) = state else {
+                    anyhow::bail!("삭제할 VOD 기록을 찾을 수 없습니다.");
+                };
+                if is_active_vod_state(&state) {
+                    anyhow::bail!("진행 중인 VOD 기록은 삭제할 수 없습니다.");
+                }
+                tx.execute("DELETE FROM vod_jobs WHERE id=?1", [id])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn clear_failed_history(
+        &self,
+        scope: Option<HistoryEntryKind>,
+        active_remux_ids: &HashSet<String>,
+    ) -> Result<usize> {
+        let mut conn = self.conn()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut removed = 0usize;
+
+        if matches!(scope, None | Some(HistoryEntryKind::Live)) {
+            let mut stmt = tx.prepare(
+                "SELECT id FROM live_recordings WHERE ended_at IS NOT NULL AND UPPER(COALESCE(status, '')) IN ('FAILED', 'ERROR', 'INTERRUPTED', 'CANCELLED')",
+            )?;
+            let ids: Vec<String> = stmt
+                .query_map([], |row| row.get(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            drop(stmt);
+            for id in ids {
+                if !active_remux_ids.contains(&id) {
+                    removed += tx.execute("DELETE FROM live_recordings WHERE id=?1", [id])?;
+                }
+            }
+        }
+
+        if matches!(scope, None | Some(HistoryEntryKind::Vod)) {
+            removed += tx.execute(
+                "DELETE FROM vod_jobs WHERE UPPER(COALESCE(state, '')) IN ('FAILED', 'INTERRUPTED', 'CANCELLED')",
+                [],
+            )?;
+        }
+
+        tx.commit()?;
+        Ok(removed)
     }
 
     pub fn upsert_vod(&self, status: &VodJobStatus) -> Result<()> {

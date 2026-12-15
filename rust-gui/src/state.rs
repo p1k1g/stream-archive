@@ -183,6 +183,7 @@ pub struct QueueDisplayRow {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct HistoryDisplayRow {
+    pub id: String,
     pub kind: String,
     pub platform: String,
     pub title: String,
@@ -193,6 +194,16 @@ pub struct HistoryDisplayRow {
     pub timing: String,
     pub file: String,
     pub meta: String,
+    pub can_delete: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HistoryDeleteConfirm {
+    pub kind: String,
+    pub id: String,
+    pub title: String,
+    pub file: String,
+    pub delete_file: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -256,6 +267,7 @@ pub struct UiState {
     pub desktop_exit_pending: bool,
     pub desktop_poll_pending: bool,
     pub desktop_status: String,
+    pub remux_active_count: usize,
     pub desktop_recovery_message: String,
     pub download_notifications_enabled: bool,
     pub notify_record_start: bool,
@@ -400,6 +412,7 @@ pub struct UiState {
     pub history_calendar_year: i32,
     pub history_calendar_month: u32,
     pub history_calendar_days: Vec<HistoryCalendarDay>,
+    pub history_delete_confirm: Option<HistoryDeleteConfirm>,
 
     // Maintenance (Backup / Diagnostics / Logs)
     pub maintenance_section: MaintenanceSection,
@@ -446,6 +459,7 @@ impl Default for UiState {
             desktop_exit_pending: false,
             desktop_poll_pending: false,
             desktop_status: "상태 확인 중".into(),
+            remux_active_count: 0,
             desktop_recovery_message: String::new(),
             download_notifications_enabled: true,
             notify_record_start: false,
@@ -584,6 +598,7 @@ impl Default for UiState {
             history_calendar_year: 0,
             history_calendar_month: 0,
             history_calendar_days: Vec::new(),
+            history_delete_confirm: None,
 
             maintenance_section: MaintenanceSection::Backup,
             maintenance_busy: true,

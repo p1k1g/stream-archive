@@ -100,7 +100,7 @@ pub fn open_provider_url(platform: &str, account: &str) -> Result<(), String> {
     Err("opening a LIVE stream URL is supported only by the Windows Native UI".into())
 }
 
-const ALLOWED_MEDIA_EXTENSIONS: &[&str] = &["ts", "mp4", "mkv", "m4v", "webm", "flv", "mov"];
+use stream_archive_server::history_service::ALLOWED_MEDIA_EXTENSIONS;
 
 pub fn validated_media_file(file_path: &str) -> Result<PathBuf, String> {
     let trimmed = file_path.trim();

@@ -5,7 +5,7 @@ use stream_archive_server::{
     backup_service::{BackupPolicy, BackupSnapshot},
     diagnostics::DiagnosticsSnapshot,
     environment_settings::{EnvironmentSetting, SettingKind},
-    history_service::HistoryFilter,
+    history_service::{HistoryEntryKind, HistoryFilter},
     model::{
         Channel, HistoryResponse, NativeWatcherStatus, VodDownloadRequest, VodJobStatus,
         VodQueueSnapshot,
@@ -104,6 +104,18 @@ pub enum Request {
     QueueClearCompleted,
     QueueRetryFailed,
     HistoryLoad {
+        filter: HistoryFilter,
+        view: String,
+    },
+    HistoryDelete {
+        kind: HistoryEntryKind,
+        id: String,
+        delete_file: bool,
+        filter: HistoryFilter,
+        view: String,
+    },
+    HistoryClearFailed {
+        scope: Option<HistoryEntryKind>,
         filter: HistoryFilter,
         view: String,
     },
@@ -264,7 +276,10 @@ pub enum Response {
         poll: bool,
     },
     Error(String),
-    DesktopStatus(String),
+    DesktopStatus {
+        summary: String,
+        remux_active: usize,
+    },
     ExitCheck(Result<bool, String>),
     ExitComplete,
     Downloads(Vec<stream_archive_server::download_events::DownloadEvent>),

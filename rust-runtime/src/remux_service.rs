@@ -14,6 +14,7 @@ use crate::{
 };
 use anyhow::{Context, Result, anyhow, bail};
 use std::{
+    collections::{HashMap, HashSet},
     ffi::OsString,
     fs, io,
     path::{Path, PathBuf},
@@ -83,11 +84,67 @@ pub struct RemuxOutcome {
     pub source_deleted: bool,
 }
 
-struct ActiveJobGuard(Arc<AtomicUsize>);
+#[derive(Default)]
+struct ActiveRemuxTracker {
+    history_ids: HashMap<String, usize>,
+    sources: HashMap<PathBuf, usize>,
+}
+
+struct ActiveJobGuard {
+    active: Arc<AtomicUsize>,
+    tracker: Arc<std::sync::Mutex<ActiveRemuxTracker>>,
+    history_id: Option<String>,
+    source_key: PathBuf,
+}
+
+impl ActiveJobGuard {
+    fn enter(
+        active: Arc<AtomicUsize>,
+        tracker: Arc<std::sync::Mutex<ActiveRemuxTracker>>,
+        history_id: &str,
+        source: &Path,
+    ) -> Self {
+        let history_id = (!history_id.is_empty()).then(|| history_id.to_string());
+        let source_key = crate::file_publish::normalized_file_identity(source);
+        active.fetch_add(1, Ordering::AcqRel);
+        let mut state = tracker
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(id) = &history_id {
+            *state.history_ids.entry(id.clone()).or_insert(0) += 1;
+        }
+        *state.sources.entry(source_key.clone()).or_insert(0) += 1;
+        drop(state);
+        Self {
+            active,
+            tracker,
+            history_id,
+            source_key,
+        }
+    }
+}
 
 impl Drop for ActiveJobGuard {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::AcqRel);
+        self.active.fetch_sub(1, Ordering::AcqRel);
+        let mut state = self
+            .tracker
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(id) = &self.history_id
+            && let Some(count) = state.history_ids.get_mut(id)
+        {
+            *count -= 1;
+            if *count == 0 {
+                state.history_ids.remove(id);
+            }
+        }
+        if let Some(count) = state.sources.get_mut(&self.source_key) {
+            *count -= 1;
+            if *count == 0 {
+                state.sources.remove(&self.source_key);
+            }
+        }
     }
 }
 
@@ -98,6 +155,7 @@ pub struct RemuxManager {
     cancel: MediaCancellation,
     semaphore: Arc<Semaphore>,
     active: Arc<AtomicUsize>,
+    tracker: Arc<std::sync::Mutex<ActiveRemuxTracker>>,
     tasks: Arc<Mutex<Vec<JoinHandle<()>>>>,
 }
 
@@ -109,12 +167,43 @@ impl RemuxManager {
             cancel: MediaCancellation::new(),
             semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_REMUX_JOBS)),
             active: Arc::new(AtomicUsize::new(0)),
+            tracker: Arc::new(std::sync::Mutex::new(ActiveRemuxTracker::default())),
             tasks: Arc::new(Mutex::new(Vec::new())),
         }
     }
 
     pub fn active_count(&self) -> usize {
         self.active.load(Ordering::Acquire)
+    }
+
+    pub fn is_history_active(&self, history_id: &str) -> bool {
+        if history_id.is_empty() {
+            return false;
+        }
+        self.tracker
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .history_ids
+            .contains_key(history_id)
+    }
+
+    pub fn active_history_ids(&self) -> HashSet<String> {
+        self.tracker
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .history_ids
+            .keys()
+            .cloned()
+            .collect()
+    }
+
+    pub fn is_source_active(&self, path: &Path) -> bool {
+        let key = crate::file_publish::normalized_file_identity(path);
+        self.tracker
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .sources
+            .contains_key(&key)
     }
 
     /// Schedule a background lossless remux when enabled and source is a `.ts` file.
@@ -127,12 +216,16 @@ impl RemuxManager {
         let logs = self.logs.clone();
         let cancel = self.cancel.clone();
         let semaphore = self.semaphore.clone();
-        let active = self.active.clone();
         let tasks = self.tasks.clone();
-        active.fetch_add(1, Ordering::AcqRel);
+        let active_guard = ActiveJobGuard::enter(
+            self.active.clone(),
+            self.tracker.clone(),
+            &job.history_id,
+            &job.source,
+        );
 
         let handle = tokio::spawn(async move {
-            let _active_guard = ActiveJobGuard(active);
+            let _active_guard = active_guard;
             let Ok(_permit) = semaphore.acquire_owned().await else {
                 return;
             };
@@ -759,6 +852,45 @@ mod tests {
         assert!(out_b.output_path.is_file());
         assert!(out_a.source_deleted && !foo_ts.exists());
         assert!(out_b.source_deleted && !foo_02_ts.exists());
+    }
+
+    #[test]
+    fn active_job_guard_tracks_history_ids_and_sources_until_drop() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("live_01.ts");
+        fs::write(&source, b"ts").unwrap();
+        let manager = RemuxManager::new(dir.path().to_path_buf(), LogBuffer::new());
+        assert_eq!(manager.active_count(), 0);
+        assert!(!manager.is_history_active("rec-1"));
+        assert!(!manager.is_source_active(&source));
+
+        let guard_a = ActiveJobGuard::enter(
+            manager.active.clone(),
+            manager.tracker.clone(),
+            "rec-1",
+            &source,
+        );
+        let guard_b = ActiveJobGuard::enter(
+            manager.active.clone(),
+            manager.tracker.clone(),
+            "rec-1",
+            &source,
+        );
+        assert_eq!(manager.active_count(), 2);
+        assert!(manager.is_history_active("rec-1"));
+        assert!(manager.active_history_ids().contains("rec-1"));
+        assert!(manager.is_source_active(&source));
+
+        drop(guard_a);
+        assert_eq!(manager.active_count(), 1);
+        assert!(manager.is_history_active("rec-1"));
+        assert!(manager.is_source_active(&source));
+
+        drop(guard_b);
+        assert_eq!(manager.active_count(), 0);
+        assert!(!manager.is_history_active("rec-1"));
+        assert!(manager.active_history_ids().is_empty());
+        assert!(!manager.is_source_active(&source));
     }
 
     #[cfg(windows)]
