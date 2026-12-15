@@ -1,13 +1,15 @@
 use crate::formatting::format_bytes;
 use stream_archive_server::{
     history_service::{
-        format_history_timestamp_local, history_timestamp_sort_key, today_local_ymd,
+        format_history_timestamp_local, history_timestamp_sort_key, is_active_live_state,
+        is_active_vod_state, today_local_ymd,
     },
     model::{HistoryResponse, LiveHistoryItem, VodHistoryItem},
 };
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct HistoryRowView {
+    pub id: String,
     pub kind: String,
     pub platform: String,
     pub title: String,
@@ -18,6 +20,7 @@ pub struct HistoryRowView {
     pub timing: String,
     pub file: String,
     pub meta: String,
+    pub can_delete: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -196,7 +199,9 @@ fn live_row(item: LiveHistoryItem) -> HistoryRowView {
         detail.push_str("  ·  ");
         detail.push_str(reason);
     }
+    let can_delete = !is_active_live_state(&item.status, item.ended_at.as_deref());
     HistoryRowView {
+        id: item.id,
         kind: "LIVE".into(),
         platform: item.platform.to_string(),
         title,
@@ -210,6 +215,7 @@ fn live_row(item: LiveHistoryItem) -> HistoryRowView {
             .bno
             .map(|bno| format!("방송: {bno}"))
             .unwrap_or_default(),
+        can_delete,
     }
 }
 
@@ -243,7 +249,9 @@ fn vod_row(item: VodHistoryItem) -> HistoryRowView {
             item.kind, item.part_count, item.message
         )
     };
+    let can_delete = !is_active_vod_state(&item.state);
     HistoryRowView {
+        id: item.id,
         kind: "VOD".into(),
         platform: item.platform.to_string(),
         title,
@@ -254,6 +262,7 @@ fn vod_row(item: VodHistoryItem) -> HistoryRowView {
         timing,
         file: item.output_file.unwrap_or_default(),
         meta: item.kind,
+        can_delete,
     }
 }
 

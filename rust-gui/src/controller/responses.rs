@@ -497,8 +497,12 @@ impl AppController {
                 self.state.settings_busy = false;
                 self.state.settings_message = message;
             }
-            Response::DesktopStatus(summary) => {
+            Response::DesktopStatus {
+                summary,
+                remux_active,
+            } => {
                 self.state.desktop_poll_pending = false;
+                self.state.remux_active_count = remux_active;
                 self.state.desktop_status = summary.clone();
                 self.pending_signals
                     .push(DesktopSignal::StatusUpdated(summary));

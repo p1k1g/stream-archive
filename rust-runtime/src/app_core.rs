@@ -9,7 +9,10 @@ use crate::{
     backend::LogBuffer,
     background_tasks::{BackgroundTasks, Kind, stopped},
     backup_service::{BackupManager, BackupPolicy, BackupSnapshot, RestoreOutcome},
-    history_service::{HistoryFilter, load_history},
+    history_service::{
+        DeleteHistoryOutcome, HistoryEntryKind, HistoryFilter, is_allowed_media_extension,
+        load_history,
+    },
     model::{
         Channel, HistoryResponse, NativeWatcherStatus, VodAnalyzeRequest, VodBatchEnqueueResult,
         VodDownloadRequest, VodJobStatus, VodQueueItem, VodQueueSnapshot,
@@ -33,7 +36,7 @@ use crate::{
 };
 use anyhow::{Context, Result, bail};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashSet},
     path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
@@ -69,7 +72,26 @@ pub struct StreamArchiveCore {
     backups: BackupManager,
     config_write_lock: Arc<Mutex<()>>,
     lifecycle_lock: Arc<Mutex<()>>,
+    deleted_vod_ids: Arc<std::sync::Mutex<HashSet<String>>>,
     runtime_owner: Option<Arc<RuntimeOwnerGuard>>,
+}
+
+fn persist_vod_status_guarded(
+    store: &Store,
+    deleted_vod_ids: &std::sync::Mutex<HashSet<String>>,
+    status: &VodJobStatus,
+) -> Result<()> {
+    let deleted = deleted_vod_ids
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if status
+        .job_id
+        .as_deref()
+        .is_some_and(|id| deleted.contains(id))
+    {
+        return Ok(());
+    }
+    store.upsert_vod(status)
 }
 
 pub struct CoreOpenResult {
@@ -402,6 +424,7 @@ impl StreamArchiveCore {
             backups,
             config_write_lock,
             lifecycle_lock,
+            deleted_vod_ids: Arc::new(std::sync::Mutex::new(HashSet::new())),
             runtime_owner,
         })
     }
@@ -416,6 +439,10 @@ impl StreamArchiveCore {
 
     pub fn logs(&self) -> &LogBuffer {
         &self.logs
+    }
+
+    pub fn active_remux_count(&self) -> usize {
+        self.remux.active_count()
     }
 
     pub fn owns_runtime(&self) -> bool {
@@ -840,7 +867,7 @@ impl StreamArchiveCore {
 
     pub async fn vod_status(&self) -> Result<VodJobStatus> {
         let status = self.vod.status().await;
-        self.store.upsert_vod(&status)?;
+        persist_vod_status_guarded(&self.store, &self.deleted_vod_ids, &status)?;
         Ok(status)
     }
 
@@ -911,7 +938,7 @@ impl StreamArchiveCore {
         let tools = self.store.vod_tool_settings()?;
         apply_vod_tool_defaults(&tools, &mut req.yt_dlp_path, &mut req.ffmpeg_path);
         let status = self.vod.analyze(req).await?;
-        self.store.upsert_vod(&status)?;
+        persist_vod_status_guarded(&self.store, &self.deleted_vod_ids, &status)?;
         Ok(status)
     }
 
@@ -920,14 +947,14 @@ impl StreamArchiveCore {
         let tools = self.store.vod_tool_settings()?;
         apply_vod_tool_defaults(&tools, &mut req.yt_dlp_path, &mut req.ffmpeg_path);
         let status = self.vod.download(req).await?;
-        self.store.upsert_vod(&status)?;
+        persist_vod_status_guarded(&self.store, &self.deleted_vod_ids, &status)?;
         Ok(status)
     }
 
     pub async fn cancel_vod(&self) -> Result<VodJobStatus> {
         let _guard = self.lifecycle_lock.lock().await;
         let status = self.vod.cancel().await?;
-        self.store.upsert_vod(&status)?;
+        persist_vod_status_guarded(&self.store, &self.deleted_vod_ids, &status)?;
         Ok(status)
     }
 
@@ -1010,6 +1037,163 @@ impl StreamArchiveCore {
         load_history(self.store.path(), filter)
     }
 
+    pub async fn delete_history_entry(
+        &self,
+        kind: HistoryEntryKind,
+        id: &str,
+        delete_file: bool,
+    ) -> Result<DeleteHistoryOutcome> {
+        let _config_guard = self.config_write_lock.lock().await;
+        if self.another_runtime_active()? {
+            bail!(
+                "다른 Stream Archive 프로세스가 데이터베이스를 사용 중이어서 기록을 삭제할 수 없습니다."
+            );
+        }
+        let id = id.trim();
+        if id.is_empty() {
+            bail!("삭제할 기록 ID가 비어 있습니다.");
+        }
+        if kind == HistoryEntryKind::Live && self.remux.is_history_active(id) {
+            bail!("Remux가 진행 중인 녹화 기록은 삭제할 수 없습니다.");
+        }
+        let Some(entry) = self.store.history_entry_state(kind, id)? else {
+            bail!("삭제할 기록을 찾을 수 없습니다.");
+        };
+        if entry.active {
+            bail!("진행 중인 기록은 삭제할 수 없습니다.");
+        }
+
+        let mut deleted_file = false;
+        let mut file_warning = None;
+        if delete_file {
+            if let Some(raw_path) = entry
+                .file_path
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+            {
+                let path = PathBuf::from(raw_path);
+                if !is_allowed_media_extension(&path) {
+                    bail!(
+                        "허용된 미디어 파일 형식만 삭제할 수 있습니다: {}",
+                        path.display()
+                    );
+                }
+                if self.remux.is_source_active(&path) {
+                    bail!("Remux가 진행 중인 원본 파일은 삭제할 수 없습니다.");
+                }
+                let target_id = crate::file_publish::normalized_file_identity(&path);
+                let watcher = self.watcher.status().await?;
+                if watcher.channels.iter().any(|ch| {
+                    ch.file.as_deref().is_some_and(|file| {
+                        crate::file_publish::normalized_file_identity(Path::new(file)) == target_id
+                    })
+                }) {
+                    bail!("현재 녹화 중인 파일은 삭제할 수 없습니다.");
+                }
+                let vod = self.vod.status().await;
+                if vod.running
+                    && vod.output_file.as_deref().is_some_and(|file| {
+                        crate::file_publish::normalized_file_identity(Path::new(file)) == target_id
+                    })
+                {
+                    bail!("현재 다운로드 중인 파일은 삭제할 수 없습니다.");
+                }
+                let store = self.store.clone();
+                let id_owned = id.to_string();
+                let remove_path = path.clone();
+                let removal = tokio::task::spawn_blocking(move || -> Result<(bool, Option<String>)> {
+                    if store.other_history_references_file(kind, &id_owned, &remove_path)? {
+                        return Ok((
+                            false,
+                            Some(
+                                "다른 기록에서도 참조 중인 파일이어서 파일은 보존하고 기록만 삭제했습니다."
+                                    .into(),
+                            ),
+                        ));
+                    }
+                    match std::fs::symlink_metadata(&remove_path) {
+                        Ok(meta) => {
+                            if !meta.file_type().is_file() {
+                                bail!(
+                                    "일반 미디어 파일이 아니어서 삭제할 수 없습니다: {}",
+                                    remove_path.display()
+                                );
+                            }
+                            std::fs::remove_file(&remove_path).with_context(|| {
+                                format!(
+                                    "미디어 파일 삭제 실패(다른 프로그램에서 사용 중일 수 있습니다): {}",
+                                    remove_path.display()
+                                )
+                            })?;
+                            Ok((true, None))
+                        }
+                        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok((
+                            false,
+                            Some("파일이 이미 존재하지 않아 기록만 삭제했습니다.".into()),
+                        )),
+                        Err(err) => Err(err).with_context(|| {
+                            format!("미디어 파일 상태 확인 실패: {}", remove_path.display())
+                        }),
+                    }
+                })
+                .await
+                .context("media file removal task failed")??;
+                deleted_file = removal.0;
+                file_warning = removal.1;
+            } else {
+                file_warning = Some("연결된 파일 경로가 없어 기록만 삭제했습니다.".into());
+            }
+        }
+
+        {
+            let mut deleted = self
+                .deleted_vod_ids
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            self.store.delete_history_entry(kind, id)?;
+            if kind == HistoryEntryKind::Vod {
+                deleted.insert(id.to_string());
+            }
+        }
+        self.logs
+            .push(format!(
+                "[HISTORY] deleted kind={kind:?} id={id} deleted_file={deleted_file}"
+            ))
+            .await;
+        Ok(DeleteHistoryOutcome {
+            deleted_record: true,
+            deleted_file,
+            file_warning,
+        })
+    }
+
+    pub async fn clear_failed_history(&self, scope: Option<HistoryEntryKind>) -> Result<usize> {
+        let _config_guard = self.config_write_lock.lock().await;
+        if self.another_runtime_active()? {
+            bail!(
+                "다른 Stream Archive 프로세스가 데이터베이스를 사용 중이어서 기록을 정리할 수 없습니다."
+            );
+        }
+        let active_remux_ids = self.remux.active_history_ids();
+        let removed = {
+            let mut deleted = self
+                .deleted_vod_ids
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let (removed, deleted_vod_ids) =
+                self.store.clear_failed_history(scope, &active_remux_ids)?;
+            deleted.extend(deleted_vod_ids);
+            removed
+        };
+        self.logs
+            .push(format!(
+                "[HISTORY] cleared failed entries count={removed} scope={scope:?}"
+            ))
+            .await;
+        Ok(removed)
+    }
+
     pub fn storage_snapshot(&self) -> Result<crate::storage_service::StorageSnapshot> {
         crate::storage_service::snapshot(&self.store)
     }
@@ -1082,6 +1266,10 @@ impl StreamArchiveCore {
         }
 
         let outcome = self.backups.restore(file_name).await?;
+        self.deleted_vod_ids
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
         self.vod.invalidate_download_events();
         self.logs
             .push(format!(
@@ -1123,6 +1311,7 @@ impl StreamArchiveCore {
         let vod = self.vod.clone();
         let logs = self.logs.clone();
         let webhooks = self.webhooks.clone();
+        let deleted_vod_ids = self.deleted_vod_ids.clone();
         self.background_tasks
             .start(Kind::VodHistory, move |mut stop| async move {
                 #[derive(PartialEq, Eq)]
@@ -1180,7 +1369,8 @@ impl StreamArchiveCore {
                     if status.job_id.is_none() || last_synced.as_ref() == Some(&key) {
                         continue;
                     }
-                    if let Err(err) = store.upsert_vod(&status) {
+                    if let Err(err) = persist_vod_status_guarded(&store, &deleted_vod_ids, &status)
+                    {
                         logs.push(format!("[DB:WARN] VOD history sync failed: {err:#}"))
                             .await;
                     } else {
@@ -1199,7 +1389,9 @@ impl StreamArchiveCore {
         self.remux.shutdown().await;
         self.background_tasks.shutdown().await;
         // Persist the terminal result after the last periodic writer has joined.
-        if let Err(error) = self.store.upsert_vod(&self.vod.status().await) {
+        if let Err(error) =
+            persist_vod_status_guarded(&self.store, &self.deleted_vod_ids, &self.vod.status().await)
+        {
             self.logs
                 .push(format!(
                     "[DB:WARN] final VOD history sync failed: {error:#}"

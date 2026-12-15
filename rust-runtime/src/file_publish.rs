@@ -1,4 +1,34 @@
-use std::{io, path::Path};
+use std::{
+    fs, io,
+    path::{Path, PathBuf},
+};
+
+/// Normalize a path for cross-call file identity comparison (handles relative
+/// paths, symlinks when present, and Windows case/slash/verbatim differences).
+pub(crate) fn normalized_file_identity(path: &Path) -> PathBuf {
+    let resolved = if let Ok(canonical) = fs::canonicalize(path) {
+        canonical
+    } else if let (Some(parent), Some(file_name)) = (path.parent(), path.file_name())
+        && let Ok(canonical_parent) = fs::canonicalize(parent)
+    {
+        canonical_parent.join(file_name)
+    } else if path.is_relative()
+        && let Ok(cwd) = std::env::current_dir()
+    {
+        cwd.join(path)
+    } else {
+        path.to_path_buf()
+    };
+    #[cfg(windows)]
+    {
+        let stripped = crate::backend::strip_windows_verbatim_prefix(&resolved.to_string_lossy());
+        PathBuf::from(stripped.replace('/', r"\").to_lowercase())
+    }
+    #[cfg(not(windows))]
+    {
+        resolved
+    }
+}
 
 /// Publish a completed file on the same filesystem without replacing a racing writer.
 pub(crate) fn move_no_replace(source: &Path, target: &Path) -> io::Result<()> {

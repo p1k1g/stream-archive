@@ -1058,3 +1058,143 @@ fn v1_2_batch_vod_enqueue_and_webhook_actions_dispatch_cleanly() {
         Ok(Request::ClearProviderCredentials(ref p)) if p == "WEBHOOK"
     ));
 }
+
+#[test]
+fn remux_status_and_history_delete_clear_flows_work_cleanly() {
+    use crate::controller::DesktopSignal;
+    use crate::core_worker::Response;
+    use stream_archive_server::{
+        history_service::HistoryEntryKind,
+        model::{HistoryResponse, LiveHistoryItem, VodHistoryItem},
+        support::platform::PlatformId,
+    };
+
+    let (mut ctrl, rx) = AppController::new_disconnected_for_test();
+    let _ = rx.try_iter().count();
+
+    // DesktopStatus updates remux_active_count and tray summary signal.
+    ctrl.apply_response_for_test(Response::DesktopStatus {
+        summary: "녹화 0개 / Remux 2개 / 다운로드 0개 / 대기 0개 / 감시 중지".into(),
+        remux_active: 2,
+    });
+    assert_eq!(ctrl.state.remux_active_count, 2);
+    assert!(ctrl.take_desktop_signals().iter().any(|sig| matches!(
+        sig,
+        DesktopSignal::StatusUpdated(summary) if summary.contains("Remux 2개")
+    )));
+
+    // Active rows have can_delete=false; finished rows have can_delete=true.
+    ctrl.apply_response_for_test(Response::History {
+        history: HistoryResponse {
+            live: vec![
+                LiveHistoryItem {
+                    id: "live-rec".into(),
+                    platform: PlatformId::Soop,
+                    account: "a".into(),
+                    channel_name: "A".into(),
+                    bno: None,
+                    title: Some("녹화 중".into()),
+                    file_path: Some(r"C:\rec\live.ts".into()),
+                    started_at: "2026-12-15T01:00:00Z".into(),
+                    ended_at: None,
+                    duration_seconds: 0,
+                    size_bytes: 0,
+                    reason: None,
+                    status: "RECORDING".into(),
+                },
+                LiveHistoryItem {
+                    id: "live-done".into(),
+                    platform: PlatformId::Chzzk,
+                    account: "b".into(),
+                    channel_name: "B".into(),
+                    bno: None,
+                    title: Some("완료됨".into()),
+                    file_path: Some(r"C:\rec\done.mp4".into()),
+                    started_at: "2026-12-15T00:00:00Z".into(),
+                    ended_at: Some("2026-12-15T00:30:00Z".into()),
+                    duration_seconds: 1800,
+                    size_bytes: 1024,
+                    reason: None,
+                    status: "COMPLETED".into(),
+                },
+            ],
+            vod: vec![VodHistoryItem {
+                id: "vod-fail".into(),
+                platform: PlatformId::Kick,
+                kind: "DOWNLOAD".into(),
+                vod_url: "https://kick.com/video/1".into(),
+                title: "실패 VOD".into(),
+                streamer: "s".into(),
+                part_count: 1,
+                state: "FAILED".into(),
+                output_file: None,
+                message: "err".into(),
+                started_at: Some("2026-12-15T00:10:00Z".into()),
+                finished_at: Some("2026-12-15T00:11:00Z".into()),
+            }],
+        },
+        view: "ALL".into(),
+        message: None,
+    });
+    assert!(!ctrl.state.history_busy);
+    let rec_row = ctrl
+        .state
+        .history_rows
+        .iter()
+        .find(|r| r.id == "live-rec")
+        .unwrap();
+    assert!(!rec_row.can_delete);
+    let done_row = ctrl
+        .state
+        .history_rows
+        .iter()
+        .find(|r| r.id == "live-done")
+        .unwrap();
+    assert!(done_row.can_delete);
+
+    // Delete modal defaults delete_file=false, allows opt-in, and dispatches HistoryDelete.
+    ctrl.prompt_delete_history(
+        "LIVE".into(),
+        "live-done".into(),
+        "완료됨".into(),
+        r"C:\rec\done.mp4".into(),
+    );
+    assert!(
+        ctrl.state
+            .history_delete_confirm
+            .as_ref()
+            .is_some_and(|p| !p.delete_file)
+    );
+    ctrl.set_delete_history_file(true);
+    assert!(
+        ctrl.state
+            .history_delete_confirm
+            .as_ref()
+            .is_some_and(|p| p.delete_file)
+    );
+    ctrl.confirm_delete_history();
+    assert!(ctrl.state.history_delete_confirm.is_none());
+    assert!(ctrl.state.history_busy);
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(Request::HistoryDelete {
+            kind: HistoryEntryKind::Live,
+            ref id,
+            delete_file: true,
+            ..
+        }) if id == "live-done"
+    ));
+
+    // Clear failed dispatches scoped HistoryClearFailed matching active history_view.
+    ctrl.state.history_busy = false;
+    ctrl.state.history_view = "VOD".into();
+    ctrl.clear_failed_history();
+    assert!(ctrl.state.history_busy);
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(Request::HistoryClearFailed {
+            scope: Some(HistoryEntryKind::Vod),
+            ..
+        })
+    ));
+}

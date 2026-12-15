@@ -14,7 +14,7 @@ use std::{collections::BTreeMap, sync::mpsc};
 use stream_archive_server::{
     app_core::StreamArchiveCore,
     backup_service::BackupSnapshot,
-    history_service::HistoryFilter,
+    history_service::{HistoryEntryKind, HistoryFilter},
     model::{NativeWatcherStatus, VodDownloadRequest},
 };
 
@@ -108,16 +108,22 @@ pub(super) fn handle_request(
         }
         Request::DesktopStatus => {
             return spawn_async(core, runtime, responses, |core| async move {
-                Response::DesktopStatus(match desktop_snapshot(&core).await {
-                    Ok((summary, _)) => summary,
-                    Err(error) => format!("상태 확인 실패: {error}"),
-                })
+                match desktop_snapshot(&core).await {
+                    Ok(snapshot) => Response::DesktopStatus {
+                        summary: snapshot.summary,
+                        remux_active: snapshot.remux_active,
+                    },
+                    Err(error) => Response::DesktopStatus {
+                        summary: format!("상태 확인 실패: {error}"),
+                        remux_active: core.active_remux_count(),
+                    },
+                }
             });
         }
         Request::PrepareExit => Response::ExitCheck(
             runtime
                 .block_on(desktop_snapshot(core))
-                .map(|(_, active)| active),
+                .map(|snapshot| snapshot.active),
         ),
         Request::SaveWindowBounds(spec) => {
             let _ = core.save_window_bounds(&spec);
@@ -329,6 +335,26 @@ pub(super) fn handle_request(
         Request::QueueClearCompleted => handle_queue_clear_completed(core, runtime),
         Request::QueueRetryFailed => handle_queue_retry_failed(core, runtime),
         Request::HistoryLoad { filter, view } => handle_history_load(core, filter, view),
+        Request::HistoryDelete {
+            kind,
+            id,
+            delete_file,
+            filter,
+            view,
+        } => {
+            return spawn_async(core, runtime, responses, move |core| async move {
+                handle_history_delete(&core, kind, id, delete_file, filter, view).await
+            });
+        }
+        Request::HistoryClearFailed {
+            scope,
+            filter,
+            view,
+        } => {
+            return spawn_async(core, runtime, responses, move |core| async move {
+                handle_history_clear_failed(&core, scope, filter, view).await
+            });
+        }
         Request::MaintenanceLoad { active_tools } => maintenance_snapshot(
             core,
             runtime,
@@ -764,6 +790,66 @@ fn handle_history_load(core: &StreamArchiveCore, filter: HistoryFilter, view: St
             message: Some("기록을 새로고침했습니다".into()),
         },
         Err(error) => Response::HistoryError(format!("기록 새로고침 실패: {error:#}")),
+    }
+}
+
+fn reload_history_after_mutation(
+    core: &StreamArchiveCore,
+    filter: &HistoryFilter,
+    view: String,
+    ok_message: String,
+) -> Response {
+    match core.history(filter) {
+        Ok(history) => Response::History {
+            history,
+            view,
+            message: Some(ok_message),
+        },
+        Err(error) => {
+            Response::HistoryError(format!("{ok_message} 다만 목록 새로고침 실패: {error:#}"))
+        }
+    }
+}
+
+async fn handle_history_delete(
+    core: &StreamArchiveCore,
+    kind: HistoryEntryKind,
+    id: String,
+    delete_file: bool,
+    filter: HistoryFilter,
+    view: String,
+) -> Response {
+    match core.delete_history_entry(kind, &id, delete_file).await {
+        Ok(outcome) => {
+            let message = if outcome.deleted_file {
+                "기록과 미디어 파일을 삭제했습니다.".into()
+            } else if let Some(warning) = outcome.file_warning {
+                format!("기록을 삭제했습니다. ({warning})")
+            } else {
+                "선택한 기록을 삭제했습니다.".into()
+            };
+            reload_history_after_mutation(core, &filter, view, message)
+        }
+        Err(error) => Response::HistoryError(format!("기록 삭제 실패: {error:#}")),
+    }
+}
+
+async fn handle_history_clear_failed(
+    core: &StreamArchiveCore,
+    scope: Option<HistoryEntryKind>,
+    filter: HistoryFilter,
+    view: String,
+) -> Response {
+    match core.clear_failed_history(scope).await {
+        Ok(removed) => {
+            let message = if removed == 0 {
+                "정리할 실패·중단 기록이 없습니다.".into()
+            } else {
+                format!("실패·중단 기록 {removed}건을 정리했습니다.")
+            };
+            reload_history_after_mutation(core, &filter, view, message)
+        }
+        Err(error) => Response::HistoryError(format!("실패 기록 정리 실패: {error:#}")),
     }
 }
 
