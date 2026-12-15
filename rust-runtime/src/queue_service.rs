@@ -618,18 +618,25 @@ impl VodQueueManager {
     }
 
     async fn complete_worker_item(&self, id: &str, status: &VodJobStatus) {
-        if status.state == "FAILED"
-            && !self.stopping.load(Ordering::Acquire)
-            && let Ok(Some((attempt, backoff))) =
+        if status.state == "FAILED" && !self.stopping.load(Ordering::Acquire) {
+            if has_published_output(Some(status)) && is_transient_vod_error(&status.message) {
+                self.logs
+                    .push(format!(
+                        "[VOD_QUEUE:WARN] skipping auto-retry id={id}: partial output already published (published_parts={})",
+                        status.published_parts
+                    ))
+                    .await;
+            } else if let Ok(Some((attempt, backoff))) =
                 self.try_schedule_auto_retry(id, &status.message, Some(status))
-        {
-            self.logs
-                .push(format!(
-                    "[VOD_QUEUE:WARN] transient failure id={id} auto_retry={attempt}/{MAX_AUTO_RETRIES} backoff={backoff}s message={}",
-                    status.message
-                ))
-                .await;
-            return;
+            {
+                self.logs
+                    .push(format!(
+                        "[VOD_QUEUE:WARN] transient failure id={id} auto_retry={attempt}/{MAX_AUTO_RETRIES} backoff={backoff}s message={}",
+                        status.message
+                    ))
+                    .await;
+                return;
+            }
         }
         let _ = self.finish_item(id, status);
         let level = if status.state == "COMPLETED" {
@@ -703,7 +710,7 @@ impl VodQueueManager {
         reason: &str,
         status: Option<&VodJobStatus>,
     ) -> Result<Option<(u32, u64)>> {
-        if !is_transient_vod_error(reason) {
+        if has_published_output(status) || !is_transient_vod_error(reason) {
             return Ok(None);
         }
         let mut conn = self.conn()?;
@@ -885,6 +892,15 @@ fn contains_token(haystack: &str, token: &str) -> bool {
         start = idx + 1;
     }
     false
+}
+
+fn has_published_output(status: Option<&VodJobStatus>) -> bool {
+    status.is_some_and(|s| {
+        s.published_parts > 0
+            || s.output_file
+                .as_deref()
+                .is_some_and(|path| !path.trim().is_empty())
+    })
 }
 
 fn truncate_chars(value: &str, max_chars: usize) -> String {
@@ -1461,6 +1477,31 @@ mod tests {
         assert_eq!(
             queue
                 .try_schedule_auto_retry(&c.id, "Connection timed out", None)
+                .unwrap(),
+            None
+        );
+
+        // Multipart jobs that already published completed parts are not auto-replayed to avoid duplicate downloads.
+        queue
+            .conn()
+            .unwrap()
+            .execute(
+                "UPDATE vod_queue SET state='RUNNING', auto_retries=0 WHERE id=?1",
+                params![c.id],
+            )
+            .unwrap();
+        let partial_status = VodJobStatus {
+            platform: PlatformId::Soop,
+            state: "FAILED".into(),
+            current_part: 2,
+            part_count: 3,
+            published_parts: 1,
+            message: "HTTP Error 503: Service Unavailable".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            queue
+                .try_schedule_auto_retry(&c.id, &partial_status.message, Some(&partial_status))
                 .unwrap(),
             None
         );

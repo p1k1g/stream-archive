@@ -451,6 +451,7 @@ async fn run_download(
             {
                 Ok(()) if !cancel.load(Ordering::SeqCst) => {
                     files.push(output.clone());
+                    status.write().await.published_parts = files.len();
                     last_error.clear();
                     complete = true;
                     partial.completed = true;

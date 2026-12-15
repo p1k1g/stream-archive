@@ -15,6 +15,7 @@ fn completed_vod_status(message: &str) -> VodJobStatus {
         started_at: Some("2026-09-10T00:00:00Z".into()),
         finished_at: Some("2026-09-10T00:01:00Z".into()),
         analysis: None,
+        ..Default::default()
     }
 }
 
