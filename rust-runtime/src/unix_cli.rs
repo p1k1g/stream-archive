@@ -376,6 +376,7 @@ async fn add_channel(
             name: name.to_string(),
             account: account.to_string(),
             outdir: outdir.to_string(),
+            ..Default::default()
         })
         .await?;
     println!(

@@ -52,7 +52,24 @@ impl AppController {
             return;
         }
         self.channels_draft.remove(index);
+        self.state.expanded_channel_index = match self.state.expanded_channel_index {
+            Some(exp) if exp == index => None,
+            Some(exp) if exp > index => Some(exp - 1),
+            other => other,
+        };
         self.sync_channels_view(true);
+    }
+
+    pub fn channels_toggle_expand(&mut self, index: usize) {
+        if index >= self.channels_draft.rows.len() {
+            self.state.expanded_channel_index = None;
+            return;
+        }
+        if self.state.expanded_channel_index == Some(index) {
+            self.state.expanded_channel_index = None;
+        } else {
+            self.state.expanded_channel_index = Some(index);
+        }
     }
 
     pub fn channels_edit(&mut self, index: usize, field: &str, value: String) {
@@ -69,6 +86,48 @@ impl AppController {
         }
         self.channels_draft.set_enabled(index, enabled);
         self.sync_channels_view(false);
+    }
+
+    pub fn channels_set_mute_notifications(&mut self, index: usize, muted: bool) {
+        if self.state.config_busy {
+            return;
+        }
+        self.channels_draft.set_mute_notifications(index, muted);
+        self.sync_channels_view(false);
+    }
+
+    pub fn channels_export(&mut self) {
+        if self.state.config_busy {
+            return;
+        }
+        if self.channels_draft.rows.is_empty() {
+            self.state.config_message = "내보낼 채널이 없습니다.".into();
+            return;
+        }
+        if self.state.channels_dirty {
+            self.state.config_message =
+                "저장되지 않은 채널 변경사항이 있습니다. 먼저 저장한 뒤 내보내기를 실행하세요."
+                    .into();
+            return;
+        }
+        self.state.config_busy = true;
+        self.state.config_message = "채널 목록 JSON 내보내기 위치를 선택하세요...".into();
+        let _ = self.sender.send(Request::ChannelsExport);
+    }
+
+    pub fn channels_import(&mut self) {
+        if self.state.config_busy {
+            return;
+        }
+        if self.state.channels_dirty {
+            self.state.config_message =
+                "저장되지 않은 채널 변경사항이 있습니다. 먼저 저장하거나 되돌린 뒤 가져오기를 실행하세요."
+                    .into();
+            return;
+        }
+        self.state.config_busy = true;
+        self.state.config_message = "가져올 채널 목록 JSON 파일을 선택하세요...".into();
+        let _ = self.sender.send(Request::ChannelsImport);
     }
 
     pub fn channels_select_platform(&mut self, index: usize, platform: &str) {
@@ -450,8 +509,17 @@ impl AppController {
                 name: row.name.clone(),
                 account: row.account.clone(),
                 outdir: row.outdir.clone(),
+                quality_override: row.quality_override.clone(),
+                remux_override: row.remux_override.clone(),
+                mute_notifications: row.mute_notifications,
+                notes: row.notes.clone(),
             })
             .collect();
+        if let Some(exp) = self.state.expanded_channel_index
+            && exp >= self.state.channels_rows.len()
+        {
+            self.state.expanded_channel_index = None;
+        }
         self.state.channels_dirty = self.channels_draft.dirty();
         if bump_revision {
             self.state.channels_revision = self.state.channels_revision.wrapping_add(1);

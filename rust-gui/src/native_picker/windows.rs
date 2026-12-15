@@ -9,7 +9,8 @@ use windows::{
         },
         UI::Shell::{
             Common::COMDLG_FILTERSPEC, FOS_DONTADDTORECENT, FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM,
-            FOS_PATHMUSTEXIST, FOS_PICKFOLDERS, FileOpenDialog, IFileOpenDialog, IShellItem,
+            FOS_OVERWRITEPROMPT, FOS_PATHMUSTEXIST, FOS_PICKFOLDERS, FileOpenDialog,
+            FileSaveDialog, IFileDialog, IFileOpenDialog, IFileSaveDialog, IShellItem,
             SHCreateItemFromParsingName, SIGDN_FILESYSPATH,
         },
     },
@@ -67,9 +68,73 @@ pub fn pick(kind: SettingKind, initial: &str) -> Result<Option<String>> {
             return Err(error);
         }
         let selected = dialog.GetResult()?;
-        let allocated = selected.GetDisplayName(SIGDN_FILESYSPATH)?;
+        extract_shell_item_path(&selected)
+    }
+}
+
+unsafe fn extract_shell_item_path(item: &IShellItem) -> Result<Option<String>> {
+    unsafe {
+        let allocated = item.GetDisplayName(SIGDN_FILESYSPATH)?;
         let path = allocated.to_string();
         CoTaskMemFree(Some(allocated.0.cast()));
         Ok(Some(path?))
+    }
+}
+
+unsafe fn show_dialog(dialog: &IFileDialog) -> Result<Option<String>> {
+    unsafe {
+        if let Err(error) = dialog.Show(None) {
+            if error.code() == HRESULT::from_win32(ERROR_CANCELLED.0) {
+                return Ok(None);
+            }
+            return Err(error);
+        }
+        let selected = dialog.GetResult()?;
+        extract_shell_item_path(&selected)
+    }
+}
+
+pub fn pick_json_open() -> Result<Option<String>> {
+    unsafe {
+        CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()?;
+        let _apartment = Apartment;
+        let dialog: IFileOpenDialog =
+            CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)?;
+        let options = dialog.GetOptions()?
+            | FOS_FORCEFILESYSTEM
+            | FOS_PATHMUSTEXIST
+            | FOS_FILEMUSTEXIST
+            | FOS_DONTADDTORECENT;
+        dialog.SetOptions(options)?;
+        dialog.SetTitle(w!("Stream Archive - 채널 목록 JSON 가져오기"))?;
+        dialog.SetFileTypes(&[COMDLG_FILTERSPEC {
+            pszName: w!("JSON 파일 (*.json)"),
+            pszSpec: w!("*.json"),
+        }])?;
+        show_dialog(&dialog.into())
+    }
+}
+
+pub fn pick_json_save(default_file_name: &str) -> Result<Option<String>> {
+    unsafe {
+        CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()?;
+        let _apartment = Apartment;
+        let dialog: IFileSaveDialog =
+            CoCreateInstance(&FileSaveDialog, None, CLSCTX_INPROC_SERVER)?;
+        let options = dialog.GetOptions()?
+            | FOS_FORCEFILESYSTEM
+            | FOS_PATHMUSTEXIST
+            | FOS_OVERWRITEPROMPT
+            | FOS_DONTADDTORECENT;
+        dialog.SetOptions(options)?;
+        dialog.SetTitle(w!("Stream Archive - 채널 목록 JSON 내보내기"))?;
+        dialog.SetFileTypes(&[COMDLG_FILTERSPEC {
+            pszName: w!("JSON 파일 (*.json)"),
+            pszSpec: w!("*.json"),
+        }])?;
+        dialog.SetDefaultExtension(w!("json"))?;
+        let file_name = HSTRING::from(default_file_name);
+        dialog.SetFileName(&file_name)?;
+        show_dialog(&dialog.into())
     }
 }

@@ -102,6 +102,19 @@ pub struct ChannelConfigRow {
     pub name: String,
     pub account: String,
     pub outdir: String,
+    pub quality_override: String,
+    pub remux_override: String,
+    pub mute_notifications: bool,
+    pub notes: String,
+}
+
+impl ChannelConfigRow {
+    pub fn override_count(&self) -> usize {
+        usize::from(!self.quality_override.trim().is_empty())
+            + usize::from(!self.remux_override.trim().is_empty())
+            + usize::from(self.mute_notifications)
+            + usize::from(!self.notes.trim().is_empty())
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -301,6 +314,7 @@ pub struct UiState {
     pub channels_dirty: bool,
     pub channels_search: String,
     pub channels_platform_filter: String,
+    pub expanded_channel_index: Option<usize>,
     pub config_busy: bool,
     pub config_loaded: bool,
     pub config_message: String,
@@ -491,6 +505,7 @@ impl Default for UiState {
             channels_dirty: false,
             channels_search: String::new(),
             channels_platform_filter: "ALL".into(),
+            expanded_channel_index: None,
             config_busy: true,
             config_loaded: false,
             config_message: "채널 및 서비스 연결 정보를 불러오는 중...".into(),

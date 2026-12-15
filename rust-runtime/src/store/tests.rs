@@ -21,10 +21,9 @@ fn completed_vod_status(message: &str) -> VodJobStatus {
 fn channel(name: &str, account: &str) -> Channel {
     Channel {
         platform: PlatformId::Soop,
-        enabled: true,
         name: name.into(),
         account: account.into(),
-        outdir: String::new(),
+        ..Default::default()
     }
 }
 
@@ -34,10 +33,14 @@ fn kick_channels_and_live_history_survive_backup_restore_without_schema_changes(
     let store = Store::open(dir.path().join(DATABASE_FILE)).unwrap();
     let kick = Channel {
         platform: PlatformId::Kick,
-        enabled: true,
         name: "KICK 방송자".into(),
         account: "fixture".into(),
         outdir: "KICK 저장".into(),
+        quality_override: "720p60".into(),
+        remux_override: "MP4".into(),
+        mute_notifications: true,
+        notes: "해외 태그".into(),
+        ..Default::default()
     };
     let soop = Channel {
         platform: PlatformId::Soop,

@@ -18,13 +18,7 @@ impl ChannelsDraft {
     }
 
     pub fn add(&mut self) {
-        self.rows.push(Channel {
-            platform: PlatformId::Soop,
-            enabled: true,
-            name: String::new(),
-            account: String::new(),
-            outdir: String::new(),
-        });
+        self.rows.push(Channel::default());
     }
 
     pub fn remove(&mut self, index: usize) {
@@ -41,6 +35,14 @@ impl ChannelsDraft {
             "name" => channel.name = value,
             "account" => channel.account = value,
             "outdir" => channel.outdir = value,
+            "quality_override" => channel.quality_override = value,
+            "remux_override" => {
+                let normalized = value.trim().to_ascii_uppercase();
+                if matches!(normalized.as_str(), "" | "OFF" | "MP4" | "MKV") {
+                    channel.remux_override = normalized;
+                }
+            }
+            "notes" => channel.notes = value,
             _ => {}
         }
     }
@@ -48,6 +50,12 @@ impl ChannelsDraft {
     pub fn set_enabled(&mut self, index: usize, enabled: bool) {
         if let Some(channel) = self.rows.get_mut(index) {
             channel.enabled = enabled;
+        }
+    }
+
+    pub fn set_mute_notifications(&mut self, index: usize, muted: bool) {
+        if let Some(channel) = self.rows.get_mut(index) {
+            channel.mute_notifications = muted;
         }
     }
 
@@ -88,11 +96,28 @@ mod tests {
     fn channel() -> Channel {
         Channel {
             platform: PlatformId::Soop,
-            enabled: true,
             name: "Example".into(),
             account: "example".into(),
-            outdir: String::new(),
+            ..Default::default()
         }
+    }
+
+    #[test]
+    fn override_fields_edit_and_track_dirty_state() {
+        let mut draft = ChannelsDraft::default();
+        draft.load(vec![channel()]);
+        assert!(!draft.dirty());
+        draft.edit(0, "quality_override", "720p60".into());
+        draft.edit(0, "remux_override", "mp4".into());
+        draft.edit(0, "notes", "메인".into());
+        draft.set_mute_notifications(0, true);
+        assert!(draft.dirty());
+        assert_eq!(draft.rows[0].quality_override, "720p60");
+        assert_eq!(draft.rows[0].remux_override, "MP4");
+        assert_eq!(draft.rows[0].notes, "메인");
+        assert!(draft.rows[0].mute_notifications);
+        draft.edit(0, "remux_override", "INVALID".into());
+        assert_eq!(draft.rows[0].remux_override, "MP4");
     }
 
     #[test]

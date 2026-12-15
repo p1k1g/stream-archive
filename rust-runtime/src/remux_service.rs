@@ -67,6 +67,18 @@ impl RemuxFormat {
     }
 }
 
+/// Resolve the effective remux format for a channel.
+/// Empty override inherits the global `LIVE_AUTO_REMUX`; explicit `"OFF"`, `"MP4"`, or `"MKV"` overrides it.
+pub fn resolve_effective_remux_format(override_setting: &str, global: RemuxFormat) -> RemuxFormat {
+    match override_setting.trim().to_ascii_uppercase().as_str() {
+        "" => global,
+        "OFF" => RemuxFormat::Off,
+        "MP4" => RemuxFormat::Mp4,
+        "MKV" => RemuxFormat::Mkv,
+        _ => global,
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct RemuxJob {
     pub source: PathBuf,
