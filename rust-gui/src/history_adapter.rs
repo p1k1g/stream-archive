@@ -170,12 +170,11 @@ pub fn rows(history: HistoryResponse, view: &str) -> Vec<HistoryRowView> {
 }
 
 fn live_row(item: LiveHistoryItem) -> HistoryRowView {
+    let subject = format!("{} · {}", item.channel_name, item.account);
     let title = item
         .title
-        .clone()
         .filter(|value| !value.trim().is_empty())
-        .unwrap_or_else(|| item.channel_name.clone());
-    let subject = format!("{} · {}", item.channel_name, item.account);
+        .unwrap_or(item.channel_name);
     let timing = format!(
         "시작: {}  ·  종료: {}",
         format_history_timestamp_local(&item.started_at),
@@ -218,10 +217,10 @@ fn vod_row(item: VodHistoryItem) -> HistoryRowView {
     let title = if item.title.trim().is_empty() {
         "VOD 작업".into()
     } else {
-        item.title.clone()
+        item.title
     };
     let subject = if item.streamer.trim().is_empty() {
-        item.vod_url.clone()
+        item.vod_url
     } else {
         format!("{} · {}", item.streamer, item.vod_url)
     };
@@ -364,7 +363,7 @@ mod tests {
                 kind: "JOB".into(),
                 vod_url: "url".into(),
                 title: "title".into(),
-                streamer: "streamer".into(),
+                streamer: String::new(),
                 part_count: 1,
                 state: "COMPLETED".into(),
                 output_file: None,
@@ -375,10 +374,13 @@ mod tests {
         };
         let live = rows(history.clone(), "LIVE");
         assert_eq!(live.len(), 1);
+        assert_eq!(live[0].title, "channel");
         assert_eq!(live[0].state, "FUTURE_STATE");
         let vod = rows(history, "VOD");
         assert_eq!(vod.len(), 1);
         assert_eq!(vod[0].kind, "VOD");
+        assert_eq!(vod[0].title, "title");
+        assert_eq!(vod[0].subject, "url");
     }
 
     #[test]
@@ -419,5 +421,6 @@ mod tests {
         assert_eq!(all.len(), 2);
         assert_eq!(all[0].kind, "VOD");
         assert_eq!(all[1].kind, "LIVE");
+        assert_eq!(all[1].title, "older live");
     }
 }

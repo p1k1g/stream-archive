@@ -4,11 +4,11 @@
 
 Windows에서는 순수 Rust GPUI Native GUI를, Linux/macOS에서는 CLI·headless 실행을 제공합니다. Queue, History, 백업·복구, Diagnostics를 한곳에서 관리할 수 있습니다.
 
-[릴리스 및 다운로드](https://github.com/p1k1g/stream-archive/releases) · [1.2.1 릴리스 노트](docs/RELEASE_NOTES_1_2_1.md) · [운영 가이드](docs/OPERATIONS.md) · [문제 제보](https://github.com/p1k1g/stream-archive/issues)
+[릴리스 및 다운로드](https://github.com/p1k1g/stream-archive/releases) · [1.2.2 릴리스 노트](docs/RELEASE_NOTES_1_2_2.md) · [운영 가이드](docs/OPERATIONS.md) · [문제 제보](https://github.com/p1k1g/stream-archive/issues)
 
-> **Stream Archive 1.2.1 공개 — 2026-12-08**
+> **Stream Archive 1.2.2 공개 — 2026-12-15**
 >
-> [1.2.1 Release](https://github.com/p1k1g/stream-archive/releases/tag/v1.2.1)는 원격 데스크톱/세션 전환 중 발생하던 Windows 트레이 오탐 복구 배너 해소·진단 로깅 강화, 이미 실행 중인 인스턴스의 기존 창 전면 활성화(단일 인스턴스 IPC), 그리고 런타임·GUI 코드베이스 중복 제거를 포함합니다. 기존 [1.2.0 Release](https://github.com/p1k1g/stream-archive/releases/tag/v1.2.0), [1.1.1 Release](https://github.com/p1k1g/stream-archive/releases/tag/v1.1.1), [1.1.0 Release](https://github.com/p1k1g/stream-archive/releases/tag/v1.1.0), [1.0.9 Release](https://github.com/p1k1g/stream-archive/releases/tag/v1.0.9), [1.0.8 Release](https://github.com/p1k1g/stream-archive/releases/tag/v1.0.8), [1.0.7 Release](https://github.com/p1k1g/stream-archive/releases/tag/v1.0.7), [1.0.6 Release](https://github.com/p1k1g/stream-archive/releases/tag/v1.0.6), [1.0.5 Release](https://github.com/p1k1g/stream-archive/releases/tag/v1.0.5), [1.0.4 Release](https://github.com/p1k1g/stream-archive/releases/tag/v1.0.4), [1.0.3 Release](https://github.com/p1k1g/stream-archive/releases/tag/v1.0.3), [1.0.2 Release](https://github.com/p1k1g/stream-archive/releases/tag/v1.0.2), [1.0.1 Release](https://github.com/p1k1g/stream-archive/releases/tag/v1.0.1), [1.0.0 Release](https://github.com/p1k1g/stream-archive/releases/tag/v1.0.0)는 보존합니다.
+> [1.2.2 Release](https://github.com/p1k1g/stream-archive/releases/tag/v1.2.2)는 이력 조회와 백업 목록 표시 속도를 개선하고, DB 복원 후 정리 오류를 구분하며, 녹화 파일 저장 시 덮어쓰기를 방지합니다. 기존 [1.2.1 Release](https://github.com/p1k1g/stream-archive/releases/tag/v1.2.1), 창 전면 활성화(단일 인스턴스 IPC), 그리고 런타임·GUI 코드베이스 중복 제거를 포함합니다. 기존 [1.2.0 Release](https://github.com/p1k1g/stream-archive/releases/tag/v1.2.0), [1.1.1 Release](https://github.com/p1k1g/stream-archive/releases/tag/v1.1.1), [1.1.0 Release](https://github.com/p1k1g/stream-archive/releases/tag/v1.1.0), [1.0.9 Release](https://github.com/p1k1g/stream-archive/releases/tag/v1.0.9), [1.0.8 Release](https://github.com/p1k1g/stream-archive/releases/tag/v1.0.8), [1.0.7 Release](https://github.com/p1k1g/stream-archive/releases/tag/v1.0.7), [1.0.6 Release](https://github.com/p1k1g/stream-archive/releases/tag/v1.0.6), [1.0.5 Release](https://github.com/p1k1g/stream-archive/releases/tag/v1.0.5), [1.0.4 Release](https://github.com/p1k1g/stream-archive/releases/tag/v1.0.4), [1.0.3 Release](https://github.com/p1k1g/stream-archive/releases/tag/v1.0.3), [1.0.2 Release](https://github.com/p1k1g/stream-archive/releases/tag/v1.0.2), [1.0.1 Release](https://github.com/p1k1g/stream-archive/releases/tag/v1.0.1), [1.0.0 Release](https://github.com/p1k1g/stream-archive/releases/tag/v1.0.0)는 보존합니다.
 
 ## 화면 미리보기
 
@@ -45,15 +45,15 @@ VOD 다운로드의 대기·진행·완료·실패 상태를 확인합니다.
 
 ## 다운로드 및 지원 환경
 
-[1.2.1 Release 페이지](https://github.com/p1k1g/stream-archive/releases/tag/v1.2.1)와 아래 정식 Release asset 링크에서 패키지를 다운로드할 수 있습니다.
+[1.2.2 Release 페이지](https://github.com/p1k1g/stream-archive/releases/tag/v1.2.2)와 아래 정식 Release asset 링크에서 패키지를 다운로드할 수 있습니다.
 
 | 운영체제 | 다운로드 | 패키지 | 실행 방식 |
 |---|---|---|---|
-| Windows x64 | [Windows 다운로드](https://github.com/p1k1g/stream-archive/releases/download/v1.2.1/stream-archive-windows-x64.zip) | `stream-archive-windows-x64.zip` | `StreamArchive.exe` / `RUN.bat` |
-| Linux x64 | [Linux 다운로드](https://github.com/p1k1g/stream-archive/releases/download/v1.2.1/stream-archive-linux-x64.tar.gz) | `stream-archive-linux-x64.tar.gz` | CLI·headless |
-| macOS arm64 | [macOS 다운로드](https://github.com/p1k1g/stream-archive/releases/download/v1.2.1/stream-archive-macos-arm64.tar.gz) | `stream-archive-macos-arm64.tar.gz` | CLI·headless |
+| Windows x64 | [Windows 다운로드](https://github.com/p1k1g/stream-archive/releases/download/v1.2.2/stream-archive-windows-x64.zip) | `stream-archive-windows-x64.zip` | `StreamArchive.exe` / `RUN.bat` |
+| Linux x64 | [Linux 다운로드](https://github.com/p1k1g/stream-archive/releases/download/v1.2.2/stream-archive-linux-x64.tar.gz) | `stream-archive-linux-x64.tar.gz` | CLI·headless |
+| macOS arm64 | [macOS 다운로드](https://github.com/p1k1g/stream-archive/releases/download/v1.2.2/stream-archive-macos-arm64.tar.gz) | `stream-archive-macos-arm64.tar.gz` | CLI·headless |
 
-체크섬 파일: [Windows `.sha256`](https://github.com/p1k1g/stream-archive/releases/download/v1.2.1/stream-archive-windows-x64.zip.sha256) · [Linux `.sha256`](https://github.com/p1k1g/stream-archive/releases/download/v1.2.1/stream-archive-linux-x64.tar.gz.sha256) · [macOS `.sha256`](https://github.com/p1k1g/stream-archive/releases/download/v1.2.1/stream-archive-macos-arm64.tar.gz.sha256)
+체크섬 파일: [Windows `.sha256`](https://github.com/p1k1g/stream-archive/releases/download/v1.2.2/stream-archive-windows-x64.zip.sha256) · [Linux `.sha256`](https://github.com/p1k1g/stream-archive/releases/download/v1.2.2/stream-archive-linux-x64.tar.gz.sha256) · [macOS `.sha256`](https://github.com/p1k1g/stream-archive/releases/download/v1.2.2/stream-archive-macos-arm64.tar.gz.sha256)
 
 이전 버전은 [1.2.0 Release](https://github.com/p1k1g/stream-archive/releases/tag/v1.2.0), [1.1.1 Release](https://github.com/p1k1g/stream-archive/releases/tag/v1.1.1), [1.1.0 Release](https://github.com/p1k1g/stream-archive/releases/tag/v1.1.0), [1.0.9 Release](https://github.com/p1k1g/stream-archive/releases/tag/v1.0.9), [1.0.8 Release](https://github.com/p1k1g/stream-archive/releases/tag/v1.0.8), [1.0.7 Release](https://github.com/p1k1g/stream-archive/releases/tag/v1.0.7), [1.0.6 Release](https://github.com/p1k1g/stream-archive/releases/tag/v1.0.6), [1.0.5 Release](https://github.com/p1k1g/stream-archive/releases/tag/v1.0.5), [1.0.4 Release](https://github.com/p1k1g/stream-archive/releases/tag/v1.0.4), [1.0.3 Release](https://github.com/p1k1g/stream-archive/releases/tag/v1.0.3), [1.0.2 Release](https://github.com/p1k1g/stream-archive/releases/tag/v1.0.2), [1.0.1 Release](https://github.com/p1k1g/stream-archive/releases/tag/v1.0.1), [1.0.0 Release](https://github.com/p1k1g/stream-archive/releases/tag/v1.0.0)에서 받을 수 있으며 [1.0.2 체크섬](docs/releases/v1.0.2/), [1.0.1 체크섬](docs/releases/v1.0.1/), [1.0.0 체크섬](docs/releases/v1.0.0/)도 유지합니다.
 
@@ -180,7 +180,7 @@ Windows는 CurrentUser DPAPI, Linux는 `secret-tool`을 통한 Secret Service, m
 
 | 문서 | 내용 |
 |---|---|
-| [1.2.1 릴리스 노트](docs/RELEASE_NOTES_1_2_1.md) | 지원 범위·변경사항·안내 |
+| [1.2.2 릴리스 노트](docs/RELEASE_NOTES_1_2_2.md) | 지원 범위·변경사항·안내 |
 | [1.2.0 릴리스 노트](docs/RELEASE_NOTES_1_2_0.md) | 이전 버전 릴리스 노트 |
 | [운영 가이드](docs/OPERATIONS.md) | 백업·복구·업그레이드·rollback |
 | [Cloudflare Worker 설정](docs/CLOUDFLARE_WORKER.md) | SOOP LIVE용 Worker 생성·secret·앱 연결 |

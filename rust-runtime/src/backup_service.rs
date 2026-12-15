@@ -8,7 +8,7 @@ use std::{
     env, fs,
     path::{Path, PathBuf},
     sync::Arc,
-    time::{Duration, SystemTime},
+    time::{Duration, Instant, SystemTime},
 };
 use tokio::sync::Mutex;
 
@@ -57,6 +57,8 @@ pub struct BackupInfo {
     pub size_bytes: u64,
     pub sha256: String,
     pub integrity: String,
+    #[serde(default)]
+    pub checked_at: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -71,6 +73,34 @@ pub struct BackupSnapshot {
 pub struct RestoreOutcome {
     pub restored: BackupInfo,
     pub safety_backup: BackupInfo,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cleanup_warning: Option<String>,
+}
+
+// Listing only. Restore and retention must verify the actual files independently.
+type ListingCache = BTreeMap<PathBuf, CachedInspection>;
+
+struct CachedInspection {
+    stamp: [(u64, SystemTime); 2],
+    checked: Instant,
+    info: BackupInfo,
+}
+
+fn listing_stamp(path: &Path) -> Option<[(u64, SystemTime); 2]> {
+    fn stamp(path: &Path) -> Option<(u64, SystemTime)> {
+        let meta = fs::symlink_metadata(path).ok()?;
+        meta.is_file()
+            .then_some((meta.len(), meta.modified().ok()?))
+    }
+    for suffix in ["db-wal", "db-journal"] {
+        // Read-only quick_check can leave an empty WAL behind.
+        match fs::symlink_metadata(path.with_extension(suffix)) {
+            Ok(meta) if meta.is_file() && meta.len() == 0 => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            _ => return None,
+        }
+    }
+    Some([stamp(path)?, stamp(&path.with_extension("db.json"))?])
 }
 
 #[derive(Clone)]
@@ -78,7 +108,7 @@ pub struct BackupManager {
     store: Store,
     default_backup_dir: Arc<PathBuf>,
     env_override: bool,
-    operation: Arc<Mutex<()>>,
+    operation: Arc<Mutex<ListingCache>>,
 }
 
 impl BackupManager {
@@ -91,7 +121,7 @@ impl BackupManager {
             store,
             default_backup_dir: Arc::new(default_backup_dir),
             env_override,
-            operation: Arc::new(Mutex::new(())),
+            operation: Arc::new(Mutex::new(ListingCache::new())),
         };
         manager.ensure_policy_defaults()?;
         Ok(manager)
@@ -157,12 +187,12 @@ impl BackupManager {
         let guard = Arc::clone(&self.operation).lock_owned().await;
         let manager = self.clone();
         tokio::task::spawn_blocking(move || {
-            let _guard = guard;
+            let mut cache = guard;
             Ok(BackupSnapshot {
                 directory: manager.backup_dir().display().to_string(),
                 directory_editable: manager.backup_dir_editable(),
                 policy: manager.policy()?,
-                backups: manager.list_locked()?,
+                backups: manager.list_locked(&mut cache)?,
             })
         })
         .await
@@ -186,7 +216,7 @@ impl BackupManager {
         let policy = policy.clone();
         let directory = directory.map(str::to_owned);
         tokio::task::spawn_blocking(move || {
-            let _guard = guard;
+            let mut cache = guard;
             let mut updates = BTreeMap::from([
                 (
                     "BACKUP_ENABLED".to_string(),
@@ -222,7 +252,7 @@ impl BackupManager {
                 directory: manager.backup_dir().display().to_string(),
                 directory_editable: manager.backup_dir_editable(),
                 policy: manager.policy()?,
-                backups: manager.list_locked()?,
+                backups: manager.list_locked(&mut cache)?,
             })
         })
         .await
@@ -244,12 +274,12 @@ impl BackupManager {
         let guard = Arc::clone(&self.operation).lock_owned().await;
         let manager = self.clone();
         tokio::task::spawn_blocking(move || {
-            let _guard = guard;
+            let mut cache = guard;
             let policy = manager.policy()?;
             if !policy.enabled {
                 return Ok(None);
             }
-            let backups = manager.list_locked()?;
+            let backups = manager.list_locked(&mut cache)?;
             let newest_auto = backups
                 .iter()
                 .filter(|item| item.kind == "auto")
@@ -287,9 +317,14 @@ impl BackupManager {
             manager.store.restore_from(&source)?;
             manager.store.ensure_schema()?;
             manager.ensure_policy_defaults()?;
-            let policy = manager.policy()?;
-            manager.cleanup_locked(&policy)?;
+            // The database is already restored. Retention failure must not invite a retry.
+            let cleanup_warning = manager
+                .policy()
+                .and_then(|policy| manager.cleanup_locked(&policy))
+                .err()
+                .map(|err| format!("{err:#}"));
             Ok(RestoreOutcome {
+                cleanup_warning,
                 restored: selected,
                 safety_backup: safety,
             })
@@ -346,21 +381,46 @@ impl BackupManager {
             size_bytes,
             sha256,
             integrity: "OK".into(),
+            checked_at: Utc::now().to_rfc3339(),
         })
     }
 
-    fn list_locked(&self) -> Result<Vec<BackupInfo>> {
+    fn list_locked(&self, cache: &mut ListingCache) -> Result<Vec<BackupInfo>> {
         let backup_dir = self.backup_dir();
         fs::create_dir_all(&backup_dir)?;
+        let mut previous = std::mem::take(cache);
         let mut items = Vec::new();
         for entry in fs::read_dir(&backup_dir)? {
             let path = entry?.path();
             if !is_backup_database_name(&path) {
                 continue;
             }
-            if let Ok(info) = inspect_backup(&path) {
-                items.push(info);
+            let stamp = listing_stamp(&path);
+            if let Some(hit) = previous.remove(&path)
+                && Some(hit.stamp) == stamp
+                && hit.checked.elapsed() < AUTO_CHECK_INTERVAL
+            {
+                items.push(hit.info.clone());
+                cache.insert(path, hit);
+                continue;
             }
+            let Ok(info) = inspect_backup(&path) else {
+                continue;
+            };
+            if let Some(stamp) = stamp
+                && info.integrity == "OK"
+                && listing_stamp(&path) == Some(stamp)
+            {
+                cache.insert(
+                    path,
+                    CachedInspection {
+                        stamp,
+                        checked: Instant::now(),
+                        info: info.clone(),
+                    },
+                );
+            }
+            items.push(info);
         }
         items.sort_by(|a, b| {
             b.created_at
@@ -373,32 +433,35 @@ impl BackupManager {
     fn cleanup_locked(&self, policy: &BackupPolicy) -> Result<usize> {
         let backup_dir = self.backup_dir();
         fs::create_dir_all(&backup_dir)?;
-        let mut files: Vec<PathBuf> = fs::read_dir(&backup_dir)?
-            .filter_map(|entry| entry.ok().map(|entry| entry.path()))
-            .filter(|path| is_owned_backup(path))
-            .collect();
-        files.sort_by_key(|path| {
-            std::cmp::Reverse(
-                fs::metadata(path)
-                    .and_then(|metadata| metadata.modified())
-                    .unwrap_or(SystemTime::UNIX_EPOCH),
-            )
-        });
+        let mut files = Vec::new();
+        for entry in fs::read_dir(&backup_dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            if is_backup_database_name(&path)
+                && entry.file_type()?.is_file()
+                && path.with_extension("db.json").is_file()
+            {
+                files.push((entry.metadata()?.modified()?, path));
+            }
+        }
+        files.sort_by_key(|(modified, _)| std::cmp::Reverse(*modified));
         let now = SystemTime::now();
+        let check_count = policy.keep_count > 0 && files.len() > policy.keep_count;
+        let mut owned = 0;
         let mut removed = 0;
-        for (index, path) in files.into_iter().enumerate() {
-            let too_many = policy.keep_count > 0 && index >= policy.keep_count;
-            let too_old = if policy.retention_days > 0 {
-                fs::metadata(&path)
-                    .and_then(|metadata| metadata.modified())
-                    .ok()
-                    .and_then(|modified| now.duration_since(modified).ok())
-                    .is_some_and(|age| age.as_secs() > policy.retention_days as u64 * 86_400)
-            } else {
-                false
-            };
-            if (too_many || too_old) && fs::remove_file(&path).is_ok() {
-                let _ = fs::remove_file(path.with_extension("db.json"));
+        for (modified, path) in files {
+            let too_old = policy.retention_days > 0
+                && now
+                    .duration_since(modified)
+                    .is_ok_and(|age| age.as_secs() > policy.retention_days as u64 * 86_400);
+            if (!check_count && !too_old) || !is_owned_backup(&path) {
+                continue;
+            }
+            owned += 1;
+            if too_old || (check_count && owned > policy.keep_count) {
+                fs::remove_file(&path).context("failed to remove expired backup")?;
+                fs::remove_file(path.with_extension("db.json"))
+                    .context("failed to remove backup metadata")?;
                 removed += 1;
             }
         }
@@ -537,6 +600,7 @@ fn inspect_backup(path: &Path) -> Result<BackupInfo> {
         size_bytes,
         sha256: actual_sha,
         integrity,
+        checked_at: Utc::now().to_rfc3339(),
     })
 }
 
@@ -693,6 +757,55 @@ mod tests {
         assert_eq!(manager.backup_dir(), second);
     }
 
+    #[tokio::test]
+    async fn listing_reuses_only_unchanged_checks_and_restore_verifies_again() {
+        let (_dir, _app, backend, store) = setup();
+        let manager = BackupManager::open(store, &backend).unwrap();
+        let backup = manager.create_manual().await.unwrap();
+        let path = manager.backup_dir().join(&backup.file_name);
+        let first = manager.snapshot().await.unwrap();
+        assert_eq!(manager.operation.lock().await.len(), 1);
+        assert_eq!(first.backups, manager.snapshot().await.unwrap().backups);
+
+        let sidecar = path.with_extension("db.json");
+        let original = fs::read(&sidecar).unwrap();
+        fs::write(&sidecar, b"{}").unwrap();
+        assert!(manager.restore(&backup.file_name).await.is_err());
+        let changed = manager.snapshot().await.unwrap();
+        assert_eq!(changed.backups[0].integrity, "NO_METADATA");
+        fs::write(sidecar, original).unwrap();
+        assert_eq!(manager.snapshot().await.unwrap().backups[0].integrity, "OK");
+        fs::write(path, b"invalid database").unwrap();
+        let corrupt = manager.snapshot().await.unwrap();
+        assert_eq!(corrupt.backups[0].integrity, "INVALID_SQLITE");
+    }
+
+    #[tokio::test]
+    async fn restored_directory_unavailable_reports_cleanup_warning() {
+        let (dir, _app, backend, store) = setup();
+        let manager = BackupManager::open(store.clone(), &backend).unwrap();
+        let old = dir.path().join("previous");
+        let new = dir.path().join("current");
+        let set_dir = |path: &Path| {
+            store
+                .sync_settings(
+                    &BTreeMap::from([("BACKUP_DIR".into(), path.display().to_string())]),
+                    "test",
+                )
+                .unwrap();
+        };
+        set_dir(&old);
+        let backup = manager.create_manual().await.unwrap();
+        set_dir(&new);
+        fs::rename(&old, &new).unwrap();
+        fs::write(&old, b"not a directory").unwrap();
+
+        let outcome = manager.restore(&backup.file_name).await.unwrap();
+        assert_eq!(manager.backup_dir(), old);
+        assert!(outcome.cleanup_warning.is_some());
+        assert!(new.join(outcome.safety_backup.file_name).is_file());
+    }
+
     #[test]
     fn online_backup_round_trip_restores_database_and_creates_safety_copy() {
         let (_dir, _app, backend, store) = setup();
@@ -718,6 +831,7 @@ mod tests {
             store.setting_value("TEST").unwrap().as_deref(),
             Some("before")
         );
+        assert!(outcome.cleanup_warning.is_none());
         assert_eq!(outcome.restored.file_name, backup.file_name);
         assert_eq!(outcome.safety_backup.kind, "pre_restore");
     }

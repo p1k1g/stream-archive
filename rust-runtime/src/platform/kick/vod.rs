@@ -622,66 +622,12 @@ async fn download_with_retries(
 }
 
 fn publish_ts(source: &Path, target: &Path) -> Result<()> {
-    #[cfg(windows)]
-    {
-        use std::os::windows::ffi::OsStrExt;
-        let source: Vec<u16> = source.as_os_str().encode_wide().chain(Some(0)).collect();
-        let target: Vec<u16> = target.as_os_str().encode_wide().chain(Some(0)).collect();
-        // MoveFileW has no replace-existing flag; existing files are never overwritten.
-        if unsafe {
-            windows_sys::Win32::Storage::FileSystem::MoveFileW(source.as_ptr(), target.as_ptr())
-        } == 0
-        {
-            bail!("KICK TS 저장 마무리 실패. partial.ts 파일은 보존됩니다.");
-        }
-    }
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    {
-        use std::{ffi::CString, os::unix::ffi::OsStrExt};
-        let source = CString::new(source.as_os_str().as_bytes())?;
-        let target = CString::new(target.as_os_str().as_bytes())?;
-        // Atomic same-filesystem move without replacement, including exFAT/FAT.
-        // Do not fall back to exists()+rename(), which could overwrite a racing writer.
-        #[cfg(target_os = "linux")]
-        let result = {
-            unsafe extern "C" {
-                fn renameat2(
-                    oldfd: i32,
-                    old: *const std::ffi::c_char,
-                    newfd: i32,
-                    new: *const std::ffi::c_char,
-                    flags: u32,
-                ) -> i32;
-            }
-            // AT_FDCWD=-100; RENAME_NOREPLACE=1.
-            unsafe { renameat2(-100, source.as_ptr(), -100, target.as_ptr(), 1) }
-        };
-        #[cfg(target_os = "macos")]
-        let result = {
-            unsafe extern "C" {
-                fn renamex_np(
-                    old: *const std::ffi::c_char,
-                    new: *const std::ffi::c_char,
-                    flags: u32,
-                ) -> i32;
-            }
-            // RENAME_EXCL=0x4.
-            unsafe { renamex_np(source.as_ptr(), target.as_ptr(), 0x4) }
-        };
-        if result != 0 {
-            let error = std::io::Error::last_os_error();
-            bail!(
-                "KICK TS 저장 마무리 실패 (os_error={:?}). partial.ts 파일은 보존됩니다.",
-                error.raw_os_error()
-            );
-        }
-    }
-    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
-    {
-        std::fs::hard_link(source, target)?;
-        std::fs::remove_file(source)?;
-    }
-    Ok(())
+    crate::file_publish::move_no_replace(source, target).map_err(|err| {
+        anyhow::anyhow!(
+            "KICK TS 저장 마무리 실패 (os_error={:?}). partial.ts 파일은 보존됩니다.",
+            err.raw_os_error()
+        )
+    })
 }
 
 fn select_variant<'a>(metadata: &'a Metadata, quality: &str) -> Result<&'a Url> {

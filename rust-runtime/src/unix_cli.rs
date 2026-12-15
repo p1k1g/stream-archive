@@ -999,6 +999,9 @@ async fn command_backup(args: &[String]) -> Result<()> {
             } else {
                 println!("restored backup: {}", result.restored.file_name);
                 println!("safety backup : {}", result.safety_backup.file_name);
+                if let Some(warning) = result.cleanup_warning {
+                    eprintln!("warning: post-restore cleanup failed: {warning}");
+                }
             }
         }
         _ => bail!("usage: stream-archive-cli backup <status|create|restore> ..."),
@@ -1039,8 +1042,8 @@ fn print_backup(snapshot: &crate::backup_service::BackupSnapshot, json_mode: boo
         println!("  retention days : {}", snapshot.policy.retention_days);
         for item in &snapshot.backups {
             println!(
-                "  {} {} {} bytes {}",
-                item.created_at, item.file_name, item.size_bytes, item.integrity
+                "  {} {} {} bytes {} checked={}",
+                item.created_at, item.file_name, item.size_bytes, item.integrity, item.checked_at
             );
         }
     }

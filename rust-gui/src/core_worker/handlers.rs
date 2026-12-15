@@ -816,15 +816,20 @@ fn handle_backup_restore(
                     message: Some("복원 후 기록을 다시 불러왔습니다".into()),
                 });
             }
-            maintenance_snapshot(
-                core,
-                runtime,
-                false,
-                format!(
-                    "복원 완료: {}. 안전 백업: {}. Watcher는 중지 상태를 유지합니다.",
-                    outcome.restored.file_name, outcome.safety_backup.file_name
-                ),
-            )
+            let mut message = format!(
+                "복원 완료: {}. 안전 백업: {}. Watcher는 중지 상태를 유지합니다.",
+                outcome.restored.file_name, outcome.safety_backup.file_name
+            );
+            if let Some(warning) = outcome.cleanup_warning {
+                message.push_str(&format!(" 백업 정리 실패: {warning}"));
+            }
+            match maintenance_snapshot(core, runtime, false, message.as_str()) {
+                Response::MaintenanceError { message: err, poll } => Response::MaintenanceError {
+                    message: format!("{message} {err}"),
+                    poll,
+                },
+                response => response,
+            }
         }
         Err(error) => Response::MaintenanceError {
             message: format!("복원이 차단되었거나 실패했습니다: {error:#}"),

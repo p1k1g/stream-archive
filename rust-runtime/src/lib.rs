@@ -6,6 +6,7 @@ mod bounded_lines;
 pub mod diagnostics;
 pub mod download_events;
 pub mod environment_settings;
+mod file_publish;
 pub mod history_service;
 pub mod media_process;
 pub mod model;
