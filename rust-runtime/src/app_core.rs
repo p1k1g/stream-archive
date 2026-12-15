@@ -1085,11 +1085,9 @@ impl StreamArchiveCore {
                 let target_id = crate::file_publish::normalized_file_identity(&path);
                 let watcher = self.watcher.status().await?;
                 if watcher.channels.iter().any(|ch| {
-                    ch.status.eq_ignore_ascii_case("RECORDING")
-                        && ch.file.as_deref().is_some_and(|file| {
-                            crate::file_publish::normalized_file_identity(Path::new(file))
-                                == target_id
-                        })
+                    ch.file.as_deref().is_some_and(|file| {
+                        crate::file_publish::normalized_file_identity(Path::new(file)) == target_id
+                    })
                 }) {
                     bail!("현재 녹화 중인 파일은 삭제할 수 없습니다.");
                 }
@@ -1101,46 +1099,48 @@ impl StreamArchiveCore {
                 {
                     bail!("현재 다운로드 중인 파일은 삭제할 수 없습니다.");
                 }
-                if self.store.other_history_references_file(kind, id, &path)? {
-                    file_warning = Some(
-                        "다른 기록에서도 참조 중인 파일이어서 파일은 보존하고 기록만 삭제했습니다."
-                            .into(),
-                    );
-                } else {
-                    let remove_path = path.clone();
-                    let removal = tokio::task::spawn_blocking(move || -> Result<Option<String>> {
-                        match std::fs::symlink_metadata(&remove_path) {
-                            Ok(meta) => {
-                                if !meta.file_type().is_file() {
-                                    bail!(
-                                        "일반 미디어 파일이 아니어서 삭제할 수 없습니다: {}",
-                                        remove_path.display()
-                                    );
-                                }
-                                std::fs::remove_file(&remove_path).with_context(|| {
-                                    format!(
-                                        "미디어 파일 삭제 실패(다른 프로그램에서 사용 중일 수 있습니다): {}",
-                                        remove_path.display()
-                                    )
-                                })?;
-                                Ok(None)
-                            }
-                            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(Some(
-                                "파일이 이미 존재하지 않아 기록만 삭제했습니다.".into(),
-                            )),
-                            Err(err) => Err(err).with_context(|| {
-                                format!("미디어 파일 상태 확인 실패: {}", remove_path.display())
-                            }),
-                        }
-                    })
-                    .await
-                    .context("media file removal task failed")??;
-                    if let Some(warning) = removal {
-                        file_warning = Some(warning);
-                    } else {
-                        deleted_file = true;
+                let store = self.store.clone();
+                let id_owned = id.to_string();
+                let remove_path = path.clone();
+                let removal = tokio::task::spawn_blocking(move || -> Result<(bool, Option<String>)> {
+                    if store.other_history_references_file(kind, &id_owned, &remove_path)? {
+                        return Ok((
+                            false,
+                            Some(
+                                "다른 기록에서도 참조 중인 파일이어서 파일은 보존하고 기록만 삭제했습니다."
+                                    .into(),
+                            ),
+                        ));
                     }
-                }
+                    match std::fs::symlink_metadata(&remove_path) {
+                        Ok(meta) => {
+                            if !meta.file_type().is_file() {
+                                bail!(
+                                    "일반 미디어 파일이 아니어서 삭제할 수 없습니다: {}",
+                                    remove_path.display()
+                                );
+                            }
+                            std::fs::remove_file(&remove_path).with_context(|| {
+                                format!(
+                                    "미디어 파일 삭제 실패(다른 프로그램에서 사용 중일 수 있습니다): {}",
+                                    remove_path.display()
+                                )
+                            })?;
+                            Ok((true, None))
+                        }
+                        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok((
+                            false,
+                            Some("파일이 이미 존재하지 않아 기록만 삭제했습니다.".into()),
+                        )),
+                        Err(err) => Err(err).with_context(|| {
+                            format!("미디어 파일 상태 확인 실패: {}", remove_path.display())
+                        }),
+                    }
+                })
+                .await
+                .context("media file removal task failed")??;
+                deleted_file = removal.0;
+                file_warning = removal.1;
             } else {
                 file_warning = Some("연결된 파일 경로가 없어 기록만 삭제했습니다.".into());
             }

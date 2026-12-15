@@ -960,4 +960,30 @@ async fn history_delete_and_clear_failed_enforce_active_and_media_file_guards() 
     let after_sync = core.history(&HistoryFilter::default()).unwrap();
     assert!(!after_sync.vod.iter().any(|r| r.id == "vod-done"));
     assert!(!after_sync.vod.iter().any(|r| r.id == "vod-failed"));
+
+    // Symlink alias with a different basename still protects the shared target file.
+    #[cfg(unix)]
+    {
+        let alias = dir.path().join("renamed_alias.mp4");
+        std::os::unix::fs::symlink(&media_shared, &alias).unwrap();
+        let alias_row = make_live("live-alias", Some(&alias), "2026-09-08T07:00:00Z");
+        store.start_live(&alias_row).unwrap();
+        store
+            .finish_live(
+                "live-alias",
+                "2026-09-08T07:10:00Z",
+                600,
+                7,
+                "OK",
+                "COMPLETED",
+            )
+            .unwrap();
+        let alias_del = core
+            .delete_history_entry(HistoryEntryKind::Live, "live-shared-2", true)
+            .await
+            .unwrap();
+        assert!(alias_del.deleted_record && !alias_del.deleted_file);
+        assert!(alias_del.file_warning.is_some());
+        assert!(media_shared.is_file());
+    }
 }

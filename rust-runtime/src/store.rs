@@ -1,8 +1,6 @@
 use crate::{
     backend::{HIDDEN_SETTING_KEYS, SAFE_SETTING_KEYS},
-    history_service::{
-        HistoryEntryKind, escape_sql_like, is_active_live_state, is_active_vod_state,
-    },
+    history_service::{HistoryEntryKind, is_active_live_state, is_active_vod_state},
     model::{Channel, LiveHistoryItem, VodJobStatus},
     primary_config::VOD_TOOL_KEYS,
     support::platform::PlatformId,
@@ -929,47 +927,53 @@ impl Store {
         exclude_id: &str,
         target: &Path,
     ) -> Result<bool> {
-        let Some(file_name) = target.file_name().and_then(|name| name.to_str()) else {
-            return Ok(true);
-        };
         let target_id = crate::file_publish::normalized_file_identity(target);
-        let suffix_pattern = escape_sql_like(&file_name.to_ascii_lowercase());
-        let conn = self.conn()?;
-
-        let check_table = |sql: &str, skip_id: &str| -> Result<bool> {
-            let mut stmt = conn.prepare(sql)?;
-            let mut rows = stmt.query(params![skip_id, suffix_pattern])?;
-            while let Some(row) = rows.next()? {
-                let candidate: String = row.get(0)?;
-                if crate::file_publish::normalized_file_identity(Path::new(&candidate)) == target_id
-                {
-                    return Ok(true);
+        let candidates = {
+            let conn = self.conn()?;
+            let mut paths = Vec::new();
+            let live_skip = if exclude_kind == HistoryEntryKind::Live {
+                exclude_id
+            } else {
+                ""
+            };
+            {
+                let mut stmt = conn.prepare(
+                    "SELECT DISTINCT file_path FROM live_recordings WHERE file_path IS NOT NULL AND file_path <> '' AND id <> ?1",
+                )?;
+                let mut rows = stmt.query([live_skip])?;
+                while let Some(row) = rows.next()? {
+                    paths.push(row.get::<_, String>(0)?);
                 }
             }
-            Ok(false)
+            let vod_skip = if exclude_kind == HistoryEntryKind::Vod {
+                exclude_id
+            } else {
+                ""
+            };
+            {
+                let mut stmt = conn.prepare(
+                    "SELECT DISTINCT output_file FROM vod_jobs WHERE output_file IS NOT NULL AND output_file <> '' AND id <> ?1",
+                )?;
+                let mut rows = stmt.query([vod_skip])?;
+                while let Some(row) = rows.next()? {
+                    paths.push(row.get::<_, String>(0)?);
+                }
+            }
+            {
+                let mut stmt = conn.prepare(
+                    "SELECT DISTINCT output_file FROM vod_queue WHERE output_file IS NOT NULL AND output_file <> '' AND UPPER(COALESCE(state, '')) IN ('QUEUED', 'STARTING', 'RUNNING', 'CANCELLING')",
+                )?;
+                let mut rows = stmt.query([])?;
+                while let Some(row) = rows.next()? {
+                    paths.push(row.get::<_, String>(0)?);
+                }
+            }
+            paths
         };
 
-        let live_skip = if exclude_kind == HistoryEntryKind::Live {
-            exclude_id
-        } else {
-            ""
-        };
-        if check_table(
-            "SELECT file_path FROM live_recordings WHERE file_path IS NOT NULL AND file_path <> '' AND id <> ?1 AND LOWER(file_path) LIKE ?2 ESCAPE '\\'",
-            live_skip,
-        )? {
-            return Ok(true);
-        }
-
-        let vod_skip = if exclude_kind == HistoryEntryKind::Vod {
-            exclude_id
-        } else {
-            ""
-        };
-        check_table(
-            "SELECT output_file FROM vod_jobs WHERE output_file IS NOT NULL AND output_file <> '' AND id <> ?1 AND LOWER(output_file) LIKE ?2 ESCAPE '\\'",
-            vod_skip,
-        )
+        Ok(candidates.into_iter().any(|candidate| {
+            crate::file_publish::normalized_file_identity(Path::new(&candidate)) == target_id
+        }))
     }
 
     pub fn delete_history_entry(&self, kind: HistoryEntryKind, id: &str) -> Result<()> {

@@ -45,7 +45,7 @@ pub fn is_allowed_media_extension(path: &Path) -> bool {
         })
 }
 
-pub(crate) fn escape_sql_like(needle: &str) -> String {
+fn escape_sql_like(needle: &str) -> String {
     let mut out = String::with_capacity(needle.len() + 2);
     out.push('%');
     for ch in needle.chars() {
