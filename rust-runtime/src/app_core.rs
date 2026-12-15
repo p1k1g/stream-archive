@@ -36,7 +36,7 @@ use crate::{
 };
 use anyhow::{Context, Result, bail};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashSet},
     path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
@@ -72,7 +72,26 @@ pub struct StreamArchiveCore {
     backups: BackupManager,
     config_write_lock: Arc<Mutex<()>>,
     lifecycle_lock: Arc<Mutex<()>>,
+    deleted_vod_ids: Arc<std::sync::Mutex<HashSet<String>>>,
     runtime_owner: Option<Arc<RuntimeOwnerGuard>>,
+}
+
+fn persist_vod_status_guarded(
+    store: &Store,
+    deleted_vod_ids: &std::sync::Mutex<HashSet<String>>,
+    status: &VodJobStatus,
+) -> Result<()> {
+    let deleted = deleted_vod_ids
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if status
+        .job_id
+        .as_deref()
+        .is_some_and(|id| deleted.contains(id))
+    {
+        return Ok(());
+    }
+    store.upsert_vod(status)
 }
 
 pub struct CoreOpenResult {
@@ -405,6 +424,7 @@ impl StreamArchiveCore {
             backups,
             config_write_lock,
             lifecycle_lock,
+            deleted_vod_ids: Arc::new(std::sync::Mutex::new(HashSet::new())),
             runtime_owner,
         })
     }
@@ -847,7 +867,7 @@ impl StreamArchiveCore {
 
     pub async fn vod_status(&self) -> Result<VodJobStatus> {
         let status = self.vod.status().await;
-        self.store.upsert_vod(&status)?;
+        persist_vod_status_guarded(&self.store, &self.deleted_vod_ids, &status)?;
         Ok(status)
     }
 
@@ -918,7 +938,7 @@ impl StreamArchiveCore {
         let tools = self.store.vod_tool_settings()?;
         apply_vod_tool_defaults(&tools, &mut req.yt_dlp_path, &mut req.ffmpeg_path);
         let status = self.vod.analyze(req).await?;
-        self.store.upsert_vod(&status)?;
+        persist_vod_status_guarded(&self.store, &self.deleted_vod_ids, &status)?;
         Ok(status)
     }
 
@@ -927,14 +947,14 @@ impl StreamArchiveCore {
         let tools = self.store.vod_tool_settings()?;
         apply_vod_tool_defaults(&tools, &mut req.yt_dlp_path, &mut req.ffmpeg_path);
         let status = self.vod.download(req).await?;
-        self.store.upsert_vod(&status)?;
+        persist_vod_status_guarded(&self.store, &self.deleted_vod_ids, &status)?;
         Ok(status)
     }
 
     pub async fn cancel_vod(&self) -> Result<VodJobStatus> {
         let _guard = self.lifecycle_lock.lock().await;
         let status = self.vod.cancel().await?;
-        self.store.upsert_vod(&status)?;
+        persist_vod_status_guarded(&self.store, &self.deleted_vod_ids, &status)?;
         Ok(status)
     }
 
@@ -1126,7 +1146,16 @@ impl StreamArchiveCore {
             }
         }
 
-        self.store.delete_history_entry(kind, id)?;
+        {
+            let mut deleted = self
+                .deleted_vod_ids
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            self.store.delete_history_entry(kind, id)?;
+            if kind == HistoryEntryKind::Vod {
+                deleted.insert(id.to_string());
+            }
+        }
         self.logs
             .push(format!(
                 "[HISTORY] deleted kind={kind:?} id={id} deleted_file={deleted_file}"
@@ -1147,7 +1176,16 @@ impl StreamArchiveCore {
             );
         }
         let active_remux_ids = self.remux.active_history_ids();
-        let removed = self.store.clear_failed_history(scope, &active_remux_ids)?;
+        let removed = {
+            let mut deleted = self
+                .deleted_vod_ids
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let (removed, deleted_vod_ids) =
+                self.store.clear_failed_history(scope, &active_remux_ids)?;
+            deleted.extend(deleted_vod_ids);
+            removed
+        };
         self.logs
             .push(format!(
                 "[HISTORY] cleared failed entries count={removed} scope={scope:?}"
@@ -1228,6 +1266,10 @@ impl StreamArchiveCore {
         }
 
         let outcome = self.backups.restore(file_name).await?;
+        self.deleted_vod_ids
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
         self.vod.invalidate_download_events();
         self.logs
             .push(format!(
@@ -1269,6 +1311,7 @@ impl StreamArchiveCore {
         let vod = self.vod.clone();
         let logs = self.logs.clone();
         let webhooks = self.webhooks.clone();
+        let deleted_vod_ids = self.deleted_vod_ids.clone();
         self.background_tasks
             .start(Kind::VodHistory, move |mut stop| async move {
                 #[derive(PartialEq, Eq)]
@@ -1326,7 +1369,8 @@ impl StreamArchiveCore {
                     if status.job_id.is_none() || last_synced.as_ref() == Some(&key) {
                         continue;
                     }
-                    if let Err(err) = store.upsert_vod(&status) {
+                    if let Err(err) = persist_vod_status_guarded(&store, &deleted_vod_ids, &status)
+                    {
                         logs.push(format!("[DB:WARN] VOD history sync failed: {err:#}"))
                             .await;
                     } else {
@@ -1345,7 +1389,9 @@ impl StreamArchiveCore {
         self.remux.shutdown().await;
         self.background_tasks.shutdown().await;
         // Persist the terminal result after the last periodic writer has joined.
-        if let Err(error) = self.store.upsert_vod(&self.vod.status().await) {
+        if let Err(error) =
+            persist_vod_status_guarded(&self.store, &self.deleted_vod_ids, &self.vod.status().await)
+        {
             self.logs
                 .push(format!(
                     "[DB:WARN] final VOD history sync failed: {error:#}"

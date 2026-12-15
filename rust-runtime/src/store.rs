@@ -1017,10 +1017,11 @@ impl Store {
         &self,
         scope: Option<HistoryEntryKind>,
         active_remux_ids: &HashSet<String>,
-    ) -> Result<usize> {
+    ) -> Result<(usize, Vec<String>)> {
         let mut conn = self.conn()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let mut removed = 0usize;
+        let mut deleted_vod_ids = Vec::new();
 
         if matches!(scope, None | Some(HistoryEntryKind::Live)) {
             let mut stmt = tx.prepare(
@@ -1038,14 +1039,23 @@ impl Store {
         }
 
         if matches!(scope, None | Some(HistoryEntryKind::Vod)) {
-            removed += tx.execute(
-                "DELETE FROM vod_jobs WHERE UPPER(COALESCE(state, '')) IN ('FAILED', 'INTERRUPTED', 'CANCELLED')",
-                [],
+            let mut stmt = tx.prepare(
+                "SELECT id FROM vod_jobs WHERE UPPER(COALESCE(state, '')) IN ('FAILED', 'INTERRUPTED', 'CANCELLED')",
             )?;
+            let ids: Vec<String> = stmt
+                .query_map([], |row| row.get(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            drop(stmt);
+            for id in ids {
+                if tx.execute("DELETE FROM vod_jobs WHERE id=?1", [&id])? > 0 {
+                    removed += 1;
+                    deleted_vod_ids.push(id);
+                }
+            }
         }
 
         tx.commit()?;
-        Ok(removed)
+        Ok((removed, deleted_vod_ids))
     }
 
     pub fn upsert_vod(&self, status: &VodJobStatus) -> Result<()> {

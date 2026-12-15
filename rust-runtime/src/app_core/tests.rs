@@ -926,4 +926,38 @@ async fn history_delete_and_clear_failed_enforce_active_and_media_file_guards() 
     assert!(remaining.vod.iter().any(|r| r.id == "vod-active"));
     assert!(remaining.vod.iter().any(|r| r.id == "vod-done"));
     assert!(!remaining.vod.iter().any(|r| r.id == "vod-failed"));
+
+    // Deleted or bulk-cleared VOD job IDs must never be recreated by vod_status/sync/shutdown.
+    let del_done = core
+        .delete_history_entry(HistoryEntryKind::Vod, "vod-done", false)
+        .await
+        .unwrap();
+    assert!(del_done.deleted_record);
+    persist_vod_status_guarded(
+        &core.store,
+        &core.deleted_vod_ids,
+        &VodJobStatus {
+            job_id: Some("vod-done".into()),
+            state: "COMPLETED".into(),
+            started_at: Some("2026-09-08T06:20:00Z".into()),
+            finished_at: Some("2026-09-08T06:21:00Z".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    persist_vod_status_guarded(
+        &core.store,
+        &core.deleted_vod_ids,
+        &VodJobStatus {
+            job_id: Some("vod-failed".into()),
+            state: "FAILED".into(),
+            started_at: Some("2026-09-08T06:10:00Z".into()),
+            finished_at: Some("2026-09-08T06:11:00Z".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let after_sync = core.history(&HistoryFilter::default()).unwrap();
+    assert!(!after_sync.vod.iter().any(|r| r.id == "vod-done"));
+    assert!(!after_sync.vod.iter().any(|r| r.id == "vod-failed"));
 }
