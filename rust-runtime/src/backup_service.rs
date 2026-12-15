@@ -89,7 +89,8 @@ struct CachedInspection {
 fn listing_stamp(path: &Path) -> Option<[(u64, SystemTime); 2]> {
     fn stamp(path: &Path) -> Option<(u64, SystemTime)> {
         let meta = fs::symlink_metadata(path).ok()?;
-        meta.is_file().then_some((meta.len(), meta.modified().ok()?))
+        meta.is_file()
+            .then_some((meta.len(), meta.modified().ok()?))
     }
     for suffix in ["db-wal", "db-journal"] {
         // Read-only quick_check can leave an empty WAL behind.
