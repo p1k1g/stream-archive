@@ -39,6 +39,10 @@ CREATE TABLE IF NOT EXISTS channels (
     name TEXT NOT NULL,
     enabled INTEGER NOT NULL,
     outdir TEXT NOT NULL,
+    quality_override TEXT NOT NULL DEFAULT '',
+    remux_override TEXT NOT NULL DEFAULT '',
+    mute_notifications INTEGER NOT NULL DEFAULT 0,
+    notes TEXT NOT NULL DEFAULT '',
     updated_at TEXT NOT NULL,
     PRIMARY KEY(platform, account)
 );
@@ -775,9 +779,23 @@ impl Store {
         let tx = conn.transaction()?;
         tx.execute("DELETE FROM channels", [])?;
         for channel in channels {
+            let quality = channel.quality_override.trim();
+            let remux = channel.remux_override.trim().to_ascii_uppercase();
+            let notes = channel.notes.trim();
             tx.execute(
-                "INSERT INTO channels(platform,account,name,enabled,outdir,updated_at) VALUES(?1,?2,?3,?4,?5,?6)",
-                params![channel.platform.as_str(), channel.account, channel.name, i64::from(channel.enabled), channel.outdir, now],
+                "INSERT INTO channels(platform,account,name,enabled,outdir,quality_override,remux_override,mute_notifications,notes,updated_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+                params![
+                    channel.platform.as_str(),
+                    channel.account,
+                    channel.name,
+                    i64::from(channel.enabled),
+                    channel.outdir,
+                    quality,
+                    remux,
+                    i64::from(channel.mute_notifications),
+                    notes,
+                    now
+                ],
             )?;
         }
         tx.commit()?;
@@ -792,9 +810,12 @@ impl Store {
     pub fn insert_channel(&self, channel: &Channel) -> Result<()> {
         let now = Utc::now().to_rfc3339();
         let conn = self.conn()?;
+        let quality = channel.quality_override.trim();
+        let remux = channel.remux_override.trim().to_ascii_uppercase();
+        let notes = channel.notes.trim();
         let changed = conn.execute(
-            "INSERT INTO channels(platform,account,name,enabled,outdir,updated_at)
-             VALUES(?1,?2,?3,?4,?5,?6)
+            "INSERT INTO channels(platform,account,name,enabled,outdir,quality_override,remux_override,mute_notifications,notes,updated_at)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)
              ON CONFLICT(platform,account) DO NOTHING",
             params![
                 channel.platform.as_str(),
@@ -802,6 +823,10 @@ impl Store {
                 channel.name,
                 i64::from(channel.enabled),
                 channel.outdir,
+                quality,
+                remux,
+                i64::from(channel.mute_notifications),
+                notes,
                 now
             ],
         )?;
@@ -1142,9 +1167,42 @@ fn sidecar_path(path: &Path, suffix: &str) -> PathBuf {
 
 fn ensure_multiplatform_schema(conn: &mut Connection) -> Result<()> {
     migrate_channels_to_composite_identity(conn)?;
+    ensure_channel_override_columns(conn)?;
     add_platform_column_if_missing(conn, "live_recordings")?;
     add_platform_column_if_missing(conn, "vod_jobs")?;
     add_platform_column_if_missing(conn, "vod_queue")?;
+    Ok(())
+}
+
+fn ensure_channel_override_columns(conn: &Connection) -> Result<()> {
+    let columns = table_columns(conn, "channels")?;
+    let has = |col: &str| {
+        columns
+            .iter()
+            .any(|(name, _)| name.eq_ignore_ascii_case(col))
+    };
+    for (name, ddl) in [
+        (
+            "quality_override",
+            "ALTER TABLE channels ADD COLUMN quality_override TEXT NOT NULL DEFAULT ''",
+        ),
+        (
+            "remux_override",
+            "ALTER TABLE channels ADD COLUMN remux_override TEXT NOT NULL DEFAULT ''",
+        ),
+        (
+            "mute_notifications",
+            "ALTER TABLE channels ADD COLUMN mute_notifications INTEGER NOT NULL DEFAULT 0",
+        ),
+        (
+            "notes",
+            "ALTER TABLE channels ADD COLUMN notes TEXT NOT NULL DEFAULT ''",
+        ),
+    ] {
+        if !has(name) {
+            conn.execute_batch(ddl)?;
+        }
+    }
     Ok(())
 }
 
@@ -1242,7 +1300,7 @@ fn load_all_settings_from_conn(conn: &Connection) -> Result<BTreeMap<String, Str
 
 fn load_channels_from_conn(conn: &Connection) -> Result<Vec<Channel>> {
     let mut stmt = conn.prepare(
-        "SELECT platform,name,account,enabled,outdir FROM channels ORDER BY platform COLLATE NOCASE, name COLLATE NOCASE, account COLLATE NOCASE",
+        "SELECT platform,name,account,enabled,outdir,COALESCE(quality_override,''),COALESCE(remux_override,''),COALESCE(mute_notifications,0),COALESCE(notes,'') FROM channels ORDER BY platform COLLATE NOCASE, name COLLATE NOCASE, account COLLATE NOCASE",
     )?;
     let rows = stmt
         .query_map([], |row| {
@@ -1252,19 +1310,39 @@ fn load_channels_from_conn(conn: &Connection) -> Result<Vec<Channel>> {
                 row.get::<_, String>(2)?,
                 row.get::<_, i64>(3)?,
                 row.get::<_, String>(4)?,
+                row.get::<_, String>(5)?,
+                row.get::<_, String>(6)?,
+                row.get::<_, i64>(7)?,
+                row.get::<_, String>(8)?,
             ))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     rows.into_iter()
-        .map(|(platform, name, account, enabled, outdir)| {
-            Ok(Channel {
-                platform: platform.parse::<PlatformId>()?,
+        .map(
+            |(
+                platform,
                 name,
                 account,
-                enabled: enabled != 0,
+                enabled,
                 outdir,
-            })
-        })
+                quality_override,
+                remux_override,
+                mute_notifications,
+                notes,
+            )| {
+                Ok(Channel {
+                    platform: platform.parse::<PlatformId>()?,
+                    name,
+                    account,
+                    enabled: enabled != 0,
+                    outdir,
+                    quality_override,
+                    remux_override,
+                    mute_notifications: mute_notifications != 0,
+                    notes,
+                })
+            },
+        )
         .collect()
 }
 
@@ -1280,10 +1358,9 @@ mod tests {
     fn channel(name: &str, account: &str) -> Channel {
         Channel {
             platform: PlatformId::Soop,
-            enabled: true,
             name: name.into(),
             account: account.into(),
-            outdir: String::new(),
+            ..Default::default()
         }
     }
 
@@ -1332,5 +1409,51 @@ mod tests {
             .map(|channel| channel.account)
             .collect::<Vec<_>>();
         assert_eq!(accounts, vec!["alpha", "beta"]);
+    }
+
+    #[test]
+    fn legacy_channels_table_migrates_override_columns_without_data_loss() {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("legacy-channels.db");
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                r#"CREATE TABLE channels (
+                    platform TEXT NOT NULL COLLATE NOCASE DEFAULT 'SOOP',
+                    account TEXT NOT NULL COLLATE NOCASE,
+                    name TEXT NOT NULL,
+                    enabled INTEGER NOT NULL,
+                    outdir TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    PRIMARY KEY(platform, account)
+                );
+                INSERT INTO channels(platform,account,name,enabled,outdir,updated_at)
+                VALUES('CHZZK','0123456789abcdef0123456789abcdef','Legacy',1,'D:\Rec','2026-01-01T00:00:00Z');"#,
+            )
+            .unwrap();
+        }
+        let store = Store::open(db_path.clone()).unwrap();
+        let channels = store.channels().unwrap();
+        assert_eq!(channels.len(), 1);
+        assert_eq!(channels[0].platform, PlatformId::Chzzk);
+        assert_eq!(channels[0].name, "Legacy");
+        assert!(channels[0].quality_override.is_empty());
+        assert!(channels[0].remux_override.is_empty());
+        assert!(!channels[0].mute_notifications);
+        assert!(channels[0].notes.is_empty());
+
+        let mut updated = channels[0].clone();
+        updated.quality_override = "720p60".into();
+        updated.remux_override = "mp4".into();
+        updated.mute_notifications = true;
+        updated.notes = "게임".into();
+        store.sync_channels(&[updated]).unwrap();
+
+        let reopened = Store::open(db_path).unwrap();
+        let reloaded = reopened.channels().unwrap();
+        assert_eq!(reloaded[0].quality_override, "720p60");
+        assert_eq!(reloaded[0].remux_override, "MP4");
+        assert!(reloaded[0].mute_notifications);
+        assert_eq!(reloaded[0].notes, "게임");
     }
 }

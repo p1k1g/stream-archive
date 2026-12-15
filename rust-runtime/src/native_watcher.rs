@@ -168,7 +168,9 @@ impl ChannelState {
             return;
         }
         self.last_warning_key = Some(key);
-        if let Some(dispatcher) = webhooks {
+        if !self.channel.mute_notifications
+            && let Some(dispatcher) = webhooks
+        {
             dispatcher.notify(WebhookEvent::LiveWarning {
                 platform: self.channel.platform,
                 channel_name: self.channel.name.clone(),
@@ -421,6 +423,8 @@ impl NativeWatcherManager {
                         } else {
                             "DISABLED".into()
                         },
+                        mute_notifications: c.mute_notifications,
+                        notes: c.notes.clone(),
                         ..Default::default()
                     })
                     .collect(),
@@ -1240,7 +1244,9 @@ async fn poll_channels(
                         state.detail = None;
                         state.last_warning_key = None;
                         state.recording = Some(recording);
-                        if let Some(dispatcher) = webhooks {
+                        if !state.channel.mute_notifications
+                            && let Some(dispatcher) = webhooks
+                        {
                             dispatcher.notify(WebhookEvent::LiveStarted {
                                 platform,
                                 channel_name: state.channel.name.clone(),
@@ -1632,15 +1638,21 @@ async fn start_recording(
         channel.platform,
     )?;
 
+    let effective_recorder = effective_recorder_config(&config.recorder, channel);
     logs.push(format!(
-        "[RUST] stream resolved platform={} account={} quality={} cdn={} host={}",
-        channel.platform, channel.account, stream.quality, stream.cdn, stream.host
+        "[RUST] stream resolved platform={} account={} quality={} target_quality={} cdn={} host={}",
+        channel.platform,
+        channel.account,
+        stream.quality,
+        effective_recorder.quality,
+        stream.cdn,
+        stream.host
     ))
     .await;
 
     recorder
         .start(
-            &config.recorder,
+            &effective_recorder,
             channel.platform,
             &stream.input,
             output_file,
@@ -1650,6 +1662,16 @@ async fn start_recording(
             &channel.account,
         )
         .await
+}
+
+fn effective_recorder_config(base: &RecorderConfig, channel: &Channel) -> RecorderConfig {
+    let quality = channel.quality_override.trim();
+    if quality.is_empty() {
+        return base.clone();
+    }
+    let mut overridden = base.clone();
+    overridden.quality = quality.to_string();
+    overridden
 }
 
 fn finish_recording_hooks(
@@ -1663,12 +1685,16 @@ fn finish_recording_hooks(
 ) {
     let output_size = rec.output_size();
     let duration_secs = (Utc::now() - rec.started_at).num_seconds().max(0);
-    if trigger_remux && config.remux_format != RemuxFormat::Off && output_size > 0 {
+    let effective_remux = crate::remux_service::resolve_effective_remux_format(
+        &state.channel.remux_override,
+        config.remux_format,
+    );
+    if trigger_remux && effective_remux != RemuxFormat::Off && output_size > 0 {
         remux.enqueue(
             RemuxJob {
                 source: rec.file.clone(),
                 history_id: rec.history_id.clone(),
-                format: config.remux_format,
+                format: effective_remux,
                 delete_source: config.remux_delete_source,
                 ffmpeg_path: config.ffmpeg_path.clone(),
                 streamlink_path: config.recorder.streamlink.clone(),
@@ -1677,6 +1703,7 @@ fn finish_recording_hooks(
         );
     }
     if reason != "WATCHER EXIT"
+        && !state.channel.mute_notifications
         && let Some(dispatcher) = webhooks
     {
         dispatcher.notify(WebhookEvent::LiveFinished {
@@ -1800,6 +1827,8 @@ async fn update_snapshot(
             started_at: rec.map(|r| r.started_at.to_rfc3339()),
             suppressed: state.suppressed_broadcast_id.is_some(),
             detail: state.detail.clone(),
+            mute_notifications: state.channel.mute_notifications,
+            notes: state.channel.notes.clone(),
         });
     }
 
@@ -1996,12 +2025,16 @@ fn channel_signature(channels: &[Channel]) -> String {
         .iter()
         .map(|channel| {
             format!(
-                "{}|{}|{}|{}|{}",
+                "{}|{}|{}|{}|{}|{}|{}|{}|{}",
                 channel.platform.as_str(),
                 if channel.enabled { "Y" } else { "N" },
                 channel.name,
                 channel.account.to_ascii_lowercase(),
-                channel.outdir
+                channel.outdir,
+                channel.quality_override,
+                channel.remux_override.to_ascii_uppercase(),
+                if channel.mute_notifications { "Y" } else { "N" },
+                channel.notes
             )
         })
         .collect::<Vec<_>>()
@@ -2027,10 +2060,9 @@ mod tests {
     fn channel(name: &str, account: &str) -> Channel {
         Channel {
             platform: PlatformId::Soop,
-            enabled: true,
             name: name.into(),
             account: account.into(),
-            outdir: String::new(),
+            ..Default::default()
         }
     }
 
@@ -2040,7 +2072,7 @@ mod tests {
             enabled,
             name: "CHZZK".into(),
             account: "0123456789abcdef0123456789abcdef".into(),
-            outdir: String::new(),
+            ..Default::default()
         }
     }
 
@@ -2097,10 +2129,9 @@ mod tests {
     fn kick_session_and_scoped_commands_do_not_require_soop_credentials() {
         let kick = Channel {
             platform: PlatformId::Kick,
-            enabled: true,
             account: "fixture".into(),
             name: "KICK".into(),
-            outdir: String::new(),
+            ..Default::default()
         };
         assert!(!channels_require_soop(std::slice::from_ref(&kick)));
         let sessions = create_sessions(std::slice::from_ref(&kick), &Client::new()).unwrap();

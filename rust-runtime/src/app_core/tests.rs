@@ -987,3 +987,51 @@ async fn history_delete_and_clear_failed_enforce_active_and_media_file_guards() 
         assert!(media_shared.is_file());
     }
 }
+
+#[tokio::test]
+async fn channels_export_and_import_preserve_overrides_and_skip_duplicates() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path().join("stream-archive.db")).unwrap();
+    let core = StreamArchiveCore::assemble(dir.path().to_path_buf(), store).unwrap();
+
+    core.update_channels(&[Channel {
+        platform: PlatformId::Soop,
+        name: "Alpha".into(),
+        account: "alpha".into(),
+        quality_override: "720p60".into(),
+        remux_override: "mp4".into(),
+        mute_notifications: true,
+        notes: "메인".into(),
+        ..Default::default()
+    }])
+    .await
+    .unwrap();
+
+    let export_path = dir.path().join("exported-channels.json");
+    assert_eq!(core.export_channels_to_file(&export_path).await.unwrap(), 1);
+
+    let import_path = dir.path().join("import-channels.json");
+    let import_json = r#"{
+        "format": "stream-archive-channels",
+        "version": 1,
+        "exported_at": "2026-12-15T00:00:00Z",
+        "channels": [
+            {"platform": "SOOP", "account": "ALPHA", "name": "Dup", "outdir": "X"},
+            {"platform": "KICK", "account": "new_kick", "name": "Kick", "quality_override": "1080p60", "remux_override": "MKV", "mute_notifications": true, "notes": "태그"}
+        ]
+    }"#;
+    std::fs::write(&import_path, import_json).unwrap();
+
+    let (saved, outcome) = core.import_channels_from_file(&import_path).await.unwrap();
+    assert_eq!(outcome.added, 1);
+    assert_eq!(outcome.skipped_duplicates, 1);
+    assert_eq!(outcome.total, 2);
+    let alpha = saved.iter().find(|c| c.account == "alpha").unwrap();
+    assert_eq!(alpha.name, "Alpha");
+    assert_eq!(alpha.remux_override, "MP4");
+    let kick = saved.iter().find(|c| c.account == "new_kick").unwrap();
+    assert_eq!(kick.quality_override, "1080p60");
+    assert_eq!(kick.remux_override, "MKV");
+    assert!(kick.mute_notifications);
+    assert_eq!(kick.notes, "태그");
+}

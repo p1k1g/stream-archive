@@ -176,6 +176,70 @@ pub(super) fn handle_request(
             "저장된 채널 및 공급자 인증 정보를 다시 불러왔습니다. 편집 중이던 내용은 취소되었습니다.",
         ),
         Request::ChannelsSave(channels) => save_channels(core, runtime, channels),
+        Request::ChannelsExport => {
+            let core = core.clone();
+            let handle = runtime.handle().clone();
+            return spawn_detached(
+                responses,
+                "channels-export",
+                move || match native_picker::pick_json_save("stream-archive-channels.json") {
+                    Ok(Some(path)) => match handle
+                        .block_on(core.export_channels_to_file(std::path::Path::new(&path)))
+                    {
+                        Ok(count) => Response::ConfigMessage(format!(
+                            "채널 {count}개를 JSON으로 내보냈습니다: {path}"
+                        )),
+                        Err(error) => {
+                            Response::ConfigError(format!("채널 내보내기 실패: {error:#}"))
+                        }
+                    },
+                    Ok(None) => Response::ConfigMessage("채널 내보내기를 취소했습니다.".into()),
+                    Err(message) => {
+                        Response::ConfigError(format!("파일 저장 선택기 오류: {message}"))
+                    }
+                },
+                Response::ConfigError,
+            );
+        }
+        Request::ChannelsImport => {
+            let core = core.clone();
+            let handle = runtime.handle().clone();
+            return spawn_detached(
+                responses,
+                "channels-import",
+                move || match native_picker::pick_json_open() {
+                    Ok(Some(path)) => match handle
+                        .block_on(core.import_channels_from_file(std::path::Path::new(&path)))
+                    {
+                        Ok((_saved, outcome)) => {
+                            let msg = if outcome.added == 0 {
+                                format!(
+                                    "추가할 새 채널이 없습니다 (중복 {}개 건너뜀 · 총 {}개).",
+                                    outcome.skipped_duplicates, outcome.total
+                                )
+                            } else if outcome.skipped_duplicates > 0 {
+                                format!(
+                                    "채널 {}개를 가져왔습니다 (중복 {}개 건너뜀 · 총 {}개).",
+                                    outcome.added, outcome.skipped_duplicates, outcome.total
+                                )
+                            } else {
+                                format!(
+                                    "채널 {}개를 가져왔습니다 (총 {}개).",
+                                    outcome.added, outcome.total
+                                )
+                            };
+                            configuration_snapshot(&core, true, false, &msg)
+                        }
+                        Err(error) => {
+                            Response::ConfigError(format!("채널 가져오기 실패: {error:#}"))
+                        }
+                    },
+                    Ok(None) => Response::ConfigMessage("채널 가져오기를 취소했습니다.".into()),
+                    Err(message) => Response::ConfigError(format!("파일 선택기 오류: {message}")),
+                },
+                Response::ConfigError,
+            );
+        }
         Request::ChannelPickOutput {
             index,
             expected,

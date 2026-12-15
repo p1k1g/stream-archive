@@ -33,6 +33,8 @@ pub struct ChannelInputSet {
     pub account: Entity<InputState>,
     pub name: Entity<InputState>,
     pub outdir: Entity<InputState>,
+    pub quality_override: Entity<InputState>,
+    pub notes: Entity<InputState>,
 }
 
 pub struct MainView {
@@ -476,8 +478,27 @@ impl MainView {
                     row.outdir.clone(),
                     false,
                 );
-                for (entity, field) in [(&account, "account"), (&name, "name"), (&outdir, "outdir")]
-                {
+                let quality_override = create_input(
+                    window,
+                    cx,
+                    "전역 화질 사용 (예: 720p60, best)",
+                    row.quality_override.clone(),
+                    false,
+                );
+                let notes = create_input(
+                    window,
+                    cx,
+                    "메모 또는 태그 (예: 메인, 게임)",
+                    row.notes.clone(),
+                    false,
+                );
+                for (entity, field) in [
+                    (&account, "account"),
+                    (&name, "name"),
+                    (&outdir, "outdir"),
+                    (&quality_override, "quality_override"),
+                    (&notes, "notes"),
+                ] {
                     subscribe_input_change(
                         &mut self.channel_subscriptions,
                         entity,
@@ -491,6 +512,8 @@ impl MainView {
                     account,
                     name,
                     outdir,
+                    quality_override,
+                    notes,
                 });
             }
         }

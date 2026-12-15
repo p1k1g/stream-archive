@@ -248,11 +248,15 @@ impl AppController {
 
         let mut current_recordings = HashMap::new();
         let mut current_errors = HashSet::new();
+        let mut muted_targets = HashSet::new();
         let mut new_recordings = Vec::new();
         let mut new_errors = Vec::new();
 
         for ch in &status.channels {
             let target = live_adapter::scoped_target(ch.platform, &ch.account);
+            if ch.mute_notifications {
+                muted_targets.insert(target.clone());
+            }
             let display_name = if ch.name.trim().is_empty() {
                 ch.account.clone()
             } else {
@@ -266,7 +270,10 @@ impl AppController {
                     .or_else(|| ch.started_at.clone())
                     .unwrap_or_default();
                 let key = (target.clone(), session_key);
-                if self.seen_initial_live && !self.active_recordings.contains_key(&key) {
+                if self.seen_initial_live
+                    && !ch.mute_notifications
+                    && !self.active_recordings.contains_key(&key)
+                {
                     new_recordings.push((ch.platform.as_str().to_string(), display_name.clone()));
                 }
                 current_recordings.insert(
@@ -276,13 +283,17 @@ impl AppController {
                         name: display_name,
                         started_at: ch.started_at.clone(),
                         size_bytes: ch.size_bytes,
+                        mute_notifications: ch.mute_notifications,
                     },
                 );
             } else if matches!(
                 ch.status.as_str(),
                 "ERROR" | "AUTH" | "LOW_DISK" | "STALLED"
             ) {
-                if self.seen_initial_live && !self.notified_error_targets.contains(&target) {
+                if self.seen_initial_live
+                    && !ch.mute_notifications
+                    && !self.notified_error_targets.contains(&target)
+                {
                     new_errors.push((display_name, ch.status.clone()));
                 }
                 current_errors.insert(target);
@@ -314,8 +325,11 @@ impl AppController {
                 let mut finished_recordings: Vec<&ActiveRecordingMeta> = self
                     .active_recordings
                     .iter()
-                    .filter(|(key, _)| {
-                        !current_recordings.contains_key(*key) && !current_errors.contains(&key.0)
+                    .filter(|(key, meta)| {
+                        !meta.mute_notifications
+                            && !muted_targets.contains(&key.0)
+                            && !current_recordings.contains_key(*key)
+                            && !current_errors.contains(&key.0)
                     })
                     .map(|(_, meta)| meta)
                     .collect();

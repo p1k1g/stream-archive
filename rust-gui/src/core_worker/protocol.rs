@@ -37,6 +37,8 @@ pub enum Request {
     Pick(usize, SettingKind, String),
     ConfigReload,
     ChannelsSave(Vec<Channel>),
+    ChannelsExport,
+    ChannelsImport,
     ChannelPickOutput {
         index: usize,
         expected: Vec<Channel>,

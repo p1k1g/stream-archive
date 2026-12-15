@@ -23,6 +23,29 @@ pub fn pick_directory(initial: &str) -> Result<Option<String>, String> {
     pick(SettingKind::Directory, initial)
 }
 
+pub fn pick_json_open() -> Result<Option<String>, String> {
+    #[cfg(windows)]
+    {
+        windows::pick_json_open().map_err(|error| error.to_string())
+    }
+    #[cfg(not(windows))]
+    {
+        Err("Native file picker is supported only by the Windows desktop application".into())
+    }
+}
+
+pub fn pick_json_save(default_file_name: &str) -> Result<Option<String>, String> {
+    #[cfg(windows)]
+    {
+        windows::pick_json_save(default_file_name).map_err(|error| error.to_string())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = default_file_name;
+        Err("Native file picker is supported only by the Windows desktop application".into())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

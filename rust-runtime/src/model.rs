@@ -2,14 +2,48 @@ use crate::support::platform::PlatformId;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
+fn default_channel_enabled() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Channel {
     #[serde(default)]
     pub platform: PlatformId,
+    #[serde(default = "default_channel_enabled")]
     pub enabled: bool,
     pub name: String,
     pub account: String,
+    #[serde(default)]
     pub outdir: String,
+    /// Optional per-channel Streamlink quality expression (empty = inherit global QUALITY).
+    #[serde(default)]
+    pub quality_override: String,
+    /// Optional per-channel LIVE auto-remux override: "", "OFF", "MP4", or "MKV".
+    #[serde(default)]
+    pub remux_override: String,
+    /// Suppress desktop tray and webhook notifications for this channel.
+    #[serde(default)]
+    pub mute_notifications: bool,
+    /// Short free-form memo or tags for filtering and organization.
+    #[serde(default)]
+    pub notes: String,
+}
+
+impl Default for Channel {
+    fn default() -> Self {
+        Self {
+            platform: PlatformId::default(),
+            enabled: true,
+            name: String::new(),
+            account: String::new(),
+            outdir: String::new(),
+            quality_override: String::new(),
+            remux_override: String::new(),
+            mute_notifications: false,
+            notes: String::new(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Default)]
@@ -30,6 +64,10 @@ pub struct ChannelRuntimeStatus {
     pub started_at: Option<String>,
     pub suppressed: bool,
     pub detail: Option<String>,
+    #[serde(default)]
+    pub mute_notifications: bool,
+    #[serde(default)]
+    pub notes: String,
 }
 
 impl ChannelRuntimeStatus {

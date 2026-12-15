@@ -143,6 +143,7 @@ impl AppController {
                 self.state.config_message = message;
                 if reload_channels {
                     self.channels_draft.load(channels);
+                    self.state.expanded_channel_index = None;
                     self.sync_channels_view(true);
                 }
                 if reload_provider {

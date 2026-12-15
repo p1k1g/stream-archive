@@ -3,10 +3,9 @@ use super::*;
 fn channel(name: &str, account: &str) -> Channel {
     Channel {
         platform: PlatformId::Soop,
-        enabled: true,
         name: name.into(),
         account: account.into(),
-        outdir: String::new(),
+        ..Default::default()
     }
 }
 
@@ -16,7 +15,7 @@ fn chzzk_channel(enabled: bool) -> Channel {
         enabled,
         name: "CHZZK".into(),
         account: "0123456789abcdef0123456789abcdef".into(),
-        outdir: String::new(),
+        ..Default::default()
     }
 }
 
@@ -253,14 +252,15 @@ async fn bounded_concurrent_runner_caps_parallelism_and_collects_all_results() {
 
 #[tokio::test]
 async fn completion_revision_survives_same_broadcast_restart_in_snapshots() {
-    let channel = Channel {
+    let test_channel = Channel {
         platform: PlatformId::Soop,
-        enabled: true,
         name: "test".into(),
         account: "test".into(),
-        outdir: String::new(),
+        mute_notifications: true,
+        notes: "메인".into(),
+        ..Default::default()
     };
-    let mut state = ChannelState::new(channel);
+    let mut state = ChannelState::new(test_channel);
     state.last_broadcast_id = Some("123".into());
     state.thumbnail_url = Some("https://fixture.invalid/thumbnail.jpg".into());
     state.recording_finished("123");
@@ -277,4 +277,70 @@ async fn completion_revision_survives_same_broadcast_restart_in_snapshots() {
         Some("123")
     );
     assert!(snapshot.channels[0].completion_revision > first);
+    assert!(snapshot.channels[0].mute_notifications);
+    assert_eq!(snapshot.channels[0].notes, "메인");
+
+    let base = RecorderConfig {
+        streamlink: PathBuf::from("streamlink"),
+        quality: "best".into(),
+        stall_timeout: 60,
+        monitor_interval: 5,
+        min_free_space_gb: 0.0,
+    };
+    let default_ch = channel("A", "a");
+    assert_eq!(
+        effective_recorder_config(&base, &default_ch).quality,
+        "best"
+    );
+    let custom_ch = Channel {
+        quality_override: " 720p60 ".into(),
+        ..default_ch.clone()
+    };
+    assert_eq!(
+        effective_recorder_config(&base, &custom_ch).quality,
+        "720p60"
+    );
+    assert_eq!(
+        crate::remux_service::resolve_effective_remux_format("", RemuxFormat::Mp4),
+        RemuxFormat::Mp4
+    );
+    assert_eq!(
+        crate::remux_service::resolve_effective_remux_format("OFF", RemuxFormat::Mp4),
+        RemuxFormat::Off
+    );
+    assert_eq!(
+        crate::remux_service::resolve_effective_remux_format("mkv", RemuxFormat::Off),
+        RemuxFormat::Mkv
+    );
+
+    // Hot-reload signature changes whenever any per-channel override changes.
+    let base_sig = channel_signature(std::slice::from_ref(&default_ch));
+    assert_ne!(
+        base_sig,
+        channel_signature(&[Channel {
+            quality_override: "720p".into(),
+            ..default_ch.clone()
+        }])
+    );
+    assert_ne!(
+        base_sig,
+        channel_signature(&[Channel {
+            remux_override: "MP4".into(),
+            ..default_ch.clone()
+        }])
+    );
+    assert_ne!(
+        base_sig,
+        channel_signature(&[Channel {
+            mute_notifications: true,
+            ..default_ch.clone()
+        }])
+    );
+    assert_ne!(
+        base_sig,
+        channel_signature(&[Channel {
+            notes: "tag".into(),
+            ..default_ch
+        }])
+    );
 }

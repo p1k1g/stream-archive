@@ -36,16 +36,38 @@ pub fn render_channels_page(view: &MainView, cx: &mut Context<MainView>) -> Div 
             .gap(px(12.0))
             .child(section_header(
                 "채널 관리",
-                "SOOP · CHZZK · KICK 방송 감시 대상과 채널별 저장 폴더를 설정합니다. 저장 시 canonical SQLite에 반영됩니다.",
+                "SOOP · CHZZK · KICK 방송 감시 대상과 채널별 폴더·화질·Remux·알림 무음·메모를 설정합니다.",
             ))
             .child(
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(8.0))
+                    .gap(px(6.0))
                     .when(state.channels_dirty, |el| {
                         el.child(status_pill("변경됨", "warn", true))
                     })
+                    .child(
+                        Button::new("ch-import-btn")
+                            .outline()
+                            .small()
+                            .disabled(state.config_busy)
+                            .label("가져오기")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.controller.update(cx, |c, _| c.channels_import());
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("ch-export-btn")
+                            .outline()
+                            .small()
+                            .disabled(state.config_busy || state.channels_rows.is_empty())
+                            .label("내보내기")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.controller.update(cx, |c, _| c.channels_export());
+                                cx.notify();
+                            })),
+                    )
                     .child(
                         Button::new("ch-add-btn")
                             .outline()
@@ -104,12 +126,9 @@ pub fn render_channels_page(view: &MainView, cx: &mut Context<MainView>) -> Div 
                         .text_color(rgb(TEXT_SECONDARY))
                         .child("등록된 채널이 없습니다."),
                 )
-                .child(
-                    div()
-                        .text_size(px(11.5))
-                        .text_color(rgb(TEXT_MUTED))
-                        .child("상단의 '+ 채널 추가' 버튼을 눌러 감시할 채널을 추가하세요."),
-                ),
+                .child(div().text_size(px(11.5)).text_color(rgb(TEXT_MUTED)).child(
+                    "상단의 '+ 채널 추가' 또는 '가져오기' 버튼을 눌러 감시할 채널을 추가하세요.",
+                )),
         );
         return page;
     }
@@ -144,7 +163,9 @@ pub fn render_channels_page(view: &MainView, cx: &mut Context<MainView>) -> Div 
                 || row.account.to_ascii_lowercase().contains(&needle)
                 || row.name.to_ascii_lowercase().contains(&needle)
                 || row.outdir.to_ascii_lowercase().contains(&needle)
-                || row.platform.to_ascii_lowercase().contains(&needle);
+                || row.platform.to_ascii_lowercase().contains(&needle)
+                || row.notes.to_ascii_lowercase().contains(&needle)
+                || row.quality_override.to_ascii_lowercase().contains(&needle);
             platform_ok && search_ok
         })
         .map(|(idx, _)| idx)
@@ -235,7 +256,7 @@ pub fn render_channels_page(view: &MainView, cx: &mut Context<MainView>) -> Div 
             )
             .child(
                 div()
-                    .w(px(138.0))
+                    .w(px(192.0))
                     .flex_shrink_0()
                     .text_right()
                     .child(format!("작업 ({}개)", matching_indices.len())),
@@ -310,6 +331,14 @@ pub fn render_channels_page(view: &MainView, cx: &mut Context<MainView>) -> Div 
             );
         }
 
+        let expanded = state.expanded_channel_index == Some(idx);
+        let override_count = row.override_count();
+        let opt_label = if override_count > 0 {
+            format!("옵션({override_count})")
+        } else {
+            "옵션".into()
+        };
+
         let line = div()
             .px(px(10.0))
             .py(px(5.5))
@@ -362,12 +391,33 @@ pub fn render_channels_page(view: &MainView, cx: &mut Context<MainView>) -> Div 
             )
             .child(
                 div()
-                    .w(px(138.0))
+                    .w(px(192.0))
                     .flex_shrink_0()
                     .flex()
                     .items_center()
                     .justify_end()
                     .gap(px(4.0))
+                    .child(if expanded || override_count > 0 {
+                        Button::new(("ch-opt", idx))
+                            .primary()
+                            .xsmall()
+                            .label(opt_label)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.controller
+                                    .update(cx, |c, _| c.channels_toggle_expand(idx));
+                                cx.notify();
+                            }))
+                    } else {
+                        Button::new(("ch-opt", idx))
+                            .outline()
+                            .xsmall()
+                            .label(opt_label)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.controller
+                                    .update(cx, |c, _| c.channels_toggle_expand(idx));
+                                cx.notify();
+                            }))
+                    })
                     .child(
                         Button::new(("ch-pick", idx))
                             .outline()
@@ -406,6 +456,179 @@ pub fn render_channels_page(view: &MainView, cx: &mut Context<MainView>) -> Div 
             );
 
         table = table.child(line);
+
+        if expanded {
+            let mut remux_bar = div().flex().items_center().gap(px(4.0));
+            for (r_idx, (val, label)) in [
+                ("", "전역 기본"),
+                ("OFF", "OFF"),
+                ("MP4", "MP4"),
+                ("MKV", "MKV"),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let active = row.remux_override == val;
+                let v = val.to_string();
+                let disabled = state.config_busy;
+                remux_bar = remux_bar.child(
+                    filter_pill(("ch-remux", idx * 4 + r_idx), label, active).when(
+                        !disabled,
+                        |el| {
+                            el.on_click(cx.listener(move |this, _, _, cx| {
+                                let val_owned = v.clone();
+                                this.controller.update(cx, |c, _| {
+                                    c.channels_edit(idx, "remux_override", val_owned);
+                                });
+                                cx.notify();
+                            }))
+                        },
+                    ),
+                );
+            }
+
+            let mut quality_presets = div().flex().items_center().gap(px(4.0));
+            for (q_idx, (val, label)) in [
+                ("", "기본"),
+                ("best", "best"),
+                ("1080p60", "1080p60"),
+                ("720p60", "720p60"),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let active = row.quality_override.trim() == val;
+                let v = val.to_string();
+                let disabled = state.config_busy;
+                quality_presets = quality_presets.child(
+                    filter_pill(("ch-qpreset", idx * 4 + q_idx), label, active).when(
+                        !disabled,
+                        |el| {
+                            el.on_click(cx.listener(move |this, _, window, cx| {
+                                let val_owned = v.clone();
+                                if let Some(set) = this.channel_inputs.get(idx) {
+                                    let sync_val = val_owned.clone();
+                                    set.quality_override.update(cx, |s, cx| {
+                                        s.set_value(sync_val, window, cx);
+                                    });
+                                }
+                                this.controller.update(cx, |c, _| {
+                                    c.channels_edit(idx, "quality_override", val_owned);
+                                });
+                                cx.notify();
+                            }))
+                        },
+                    ),
+                );
+            }
+
+            let detail = div()
+                .px(px(14.0))
+                .py(px(10.0))
+                .bg(rgb(0x131820))
+                .border_b_1()
+                .border_color(rgb(BORDER))
+                .flex()
+                .flex_col()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .flex_wrap()
+                        .gap(px(12.0))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .child(
+                                    div()
+                                        .text_size(px(11.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(TEXT_SECONDARY))
+                                        .child("화질"),
+                                )
+                                .child(
+                                    div().w(px(190.0)).child(
+                                        Input::new(&inputs.quality_override)
+                                            .xsmall()
+                                            .disabled(state.config_busy),
+                                    ),
+                                )
+                                .child(quality_presets),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .child(
+                                    div()
+                                        .text_size(px(11.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(TEXT_SECONDARY))
+                                        .child("자동 Remux"),
+                                )
+                                .child(remux_bar),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .flex_wrap()
+                        .gap(px(12.0))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(8.0))
+                                .flex_1()
+                                .min_w(px(240.0))
+                                .child(
+                                    div()
+                                        .text_size(px(11.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(TEXT_SECONDARY))
+                                        .child("메모 / 태그"),
+                                )
+                                .child(
+                                    div().flex_1().child(
+                                        Input::new(&inputs.notes)
+                                            .xsmall()
+                                            .disabled(state.config_busy),
+                                    ),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(8.0))
+                                .child(
+                                    Switch::new(("ch-mute", idx))
+                                        .small()
+                                        .disabled(state.config_busy)
+                                        .checked(row.mute_notifications)
+                                        .on_click(cx.listener(move |this, checked, _, cx| {
+                                            this.controller.update(cx, |c, _| {
+                                                c.channels_set_mute_notifications(idx, *checked);
+                                            });
+                                            cx.notify();
+                                        })),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(11.5))
+                                        .text_color(rgb(TEXT_PRIMARY))
+                                        .child("이 채널 알림 무음 (트레이 · 웹훅)"),
+                                ),
+                        ),
+                );
+            table = table.child(detail);
+        }
     }
 
     page.child(table)

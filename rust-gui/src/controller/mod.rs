@@ -68,6 +68,7 @@ pub(super) struct ActiveRecordingMeta {
     pub name: String,
     pub started_at: Option<String>,
     pub size_bytes: u64,
+    pub mute_notifications: bool,
 }
 
 pub struct AppController {

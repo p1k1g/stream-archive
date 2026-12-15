@@ -283,10 +283,10 @@ mod tests {
         store
             .sync_channels(&[Channel {
                 platform: PlatformId::Soop,
-                enabled: true,
                 name: "채널".into(),
                 account: "account".into(),
                 outdir: channel_dir.display().to_string(),
+                ..Default::default()
             }])
             .unwrap();
 

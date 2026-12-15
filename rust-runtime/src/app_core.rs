@@ -19,8 +19,9 @@ use crate::{
     },
     native_watcher::NativeWatcherManager,
     primary_config::{
-        apply_vod_tool_defaults, validate_channels, validate_secret_updates,
-        validate_setting_updates,
+        ChannelImportOutcome, apply_vod_tool_defaults, merge_imported_channels,
+        normalize_channel_fields, read_channels_json_file, validate_channels,
+        validate_secret_updates, validate_setting_updates, write_channels_json_file,
     },
     queue_service::VodQueueManager,
     remux_service::RemuxManager,
@@ -775,12 +776,17 @@ impl StreamArchiveCore {
 
     pub async fn update_channels(&self, channels: &[Channel]) -> Result<Vec<Channel>> {
         validate_channels(channels)?;
+        let normalized: Vec<Channel> = channels
+            .iter()
+            .cloned()
+            .map(normalize_channel_fields)
+            .collect();
         let _guard = self.config_write_lock.lock().await;
-        self.store.sync_channels(channels)?;
+        self.store.sync_channels(&normalized)?;
         self.resource_trace.record(
             crate::resource_trace::Event::ChannelsSaved,
             crate::resource_trace::Sample {
-                channels: Some(channels.len()),
+                channels: Some(normalized.len()),
                 ..Default::default()
             },
         );
@@ -794,7 +800,56 @@ impl StreamArchiveCore {
         Ok(saved)
     }
 
+    pub async fn export_channels_to_file(&self, path: &Path) -> Result<usize> {
+        let channels = self.store.channels()?;
+        let path = path.to_path_buf();
+        let count = tokio::task::spawn_blocking(move || write_channels_json_file(&path, &channels))
+            .await
+            .context("channel export task failed")??;
+        self.logs
+            .push(format!("[CORE] exported {count} channels to JSON"))
+            .await;
+        Ok(count)
+    }
+
+    pub async fn import_channels_from_file(
+        &self,
+        path: &Path,
+    ) -> Result<(Vec<Channel>, ChannelImportOutcome)> {
+        let _guard = self.config_write_lock.lock().await;
+        if self.another_runtime_active()? {
+            bail!(
+                "다른 Stream Archive 프로세스가 데이터베이스를 사용 중이어서 채널을 가져올 수 없습니다."
+            );
+        }
+        let path = path.to_path_buf();
+        let imported = tokio::task::spawn_blocking(move || read_channels_json_file(&path))
+            .await
+            .context("channel import task failed")??;
+        let existing = self.store.channels()?;
+        let (merged, outcome) = merge_imported_channels(&existing, imported)?;
+        if outcome.added > 0 {
+            self.store.sync_channels(&merged)?;
+            self.resource_trace.record(
+                crate::resource_trace::Event::ChannelsSaved,
+                crate::resource_trace::Sample {
+                    channels: Some(merged.len()),
+                    ..Default::default()
+                },
+            );
+        }
+        let saved = self.store.channels()?;
+        self.logs
+            .push(format!(
+                "[CORE] imported channels added={} skipped_duplicates={} total={}",
+                outcome.added, outcome.skipped_duplicates, outcome.total
+            ))
+            .await;
+        Ok((saved, outcome))
+    }
+
     pub async fn add_channel(&self, channel: Channel) -> Result<Vec<Channel>> {
+        let channel = normalize_channel_fields(channel);
         validate_channels(std::slice::from_ref(&channel))?;
         let _guard = self.config_write_lock.lock().await;
         self.store.insert_channel(&channel)?;

@@ -1198,3 +1198,211 @@ fn remux_status_and_history_delete_clear_flows_work_cleanly() {
         })
     ));
 }
+
+#[test]
+fn channel_overrides_io_guards_and_muted_live_alerts_work_cleanly() {
+    use crate::core_worker::Response;
+    use std::collections::BTreeMap;
+    use stream_archive_server::model::{Channel, ChannelRuntimeStatus, NativeWatcherStatus};
+
+    let (mut ctrl, rx) = AppController::new_disconnected_for_test();
+    ctrl.state.config_busy = false;
+    let _ = rx.try_iter().count();
+
+    // Exporting with no channels is blocked cleanly.
+    ctrl.channels_export();
+    assert!(!ctrl.state.config_busy);
+    assert!(ctrl.state.config_message.contains("내보낼 채널이 없습니다"));
+    assert!(rx.try_recv().is_err());
+
+    // Importing while clean dispatches Request::ChannelsImport.
+    ctrl.channels_import();
+    assert!(ctrl.state.config_busy);
+    assert!(matches!(rx.try_recv(), Ok(Request::ChannelsImport)));
+
+    // Load two saved channels via Configuration response.
+    ctrl.apply_response_for_test(Response::Configuration {
+        channels: vec![
+            Channel {
+                platform: PlatformId::Soop,
+                name: "Alpha".into(),
+                account: "alpha".into(),
+                ..Default::default()
+            },
+            Channel {
+                platform: PlatformId::Kick,
+                name: "Beta".into(),
+                account: "beta".into(),
+                quality_override: "720p60".into(),
+                remux_override: "MP4".into(),
+                mute_notifications: true,
+                notes: "해외".into(),
+                ..Default::default()
+            },
+        ],
+        username: String::new(),
+        worker_url: String::new(),
+        telegram_chat_id: String::new(),
+        secrets: BTreeMap::new(),
+        reload_channels: true,
+        reload_provider: false,
+        message: String::new(),
+    });
+    assert!(!ctrl.state.config_busy);
+    assert!(!ctrl.state.channels_dirty);
+    assert_eq!(ctrl.state.channels_rows.len(), 2);
+    assert_eq!(ctrl.state.channels_rows[0].override_count(), 0);
+    assert_eq!(ctrl.state.channels_rows[1].override_count(), 4);
+
+    // Clean export dispatches Request::ChannelsExport.
+    ctrl.channels_export();
+    assert!(ctrl.state.config_busy);
+    assert!(matches!(rx.try_recv(), Ok(Request::ChannelsExport)));
+    ctrl.state.config_busy = false;
+
+    // Expanding row 1, editing overrides marks dirty and blocks both import and export.
+    ctrl.channels_toggle_expand(1);
+    assert_eq!(ctrl.state.expanded_channel_index, Some(1));
+    ctrl.channels_edit(0, "quality_override", "1080p60".into());
+    ctrl.channels_edit(0, "remux_override", "mkv".into());
+    ctrl.channels_edit(0, "notes", "메인".into());
+    ctrl.channels_set_mute_notifications(0, true);
+    assert!(ctrl.state.channels_dirty);
+    assert_eq!(ctrl.state.channels_rows[0].remux_override, "MKV");
+    assert_eq!(ctrl.state.channels_rows[0].override_count(), 4);
+
+    ctrl.channels_export();
+    assert!(!ctrl.state.config_busy);
+    assert!(ctrl.state.config_message.contains("저장되지 않은"));
+    assert!(rx.try_recv().is_err());
+
+    ctrl.channels_import();
+    assert!(!ctrl.state.config_busy);
+    assert!(ctrl.state.config_message.contains("저장되지 않은"));
+    assert!(rx.try_recv().is_err());
+
+    // Removing row 0 shifts expanded index 1 -> 0; reloading clears expanded index.
+    ctrl.channels_remove(0);
+    assert_eq!(ctrl.state.expanded_channel_index, Some(0));
+    ctrl.apply_response_for_test(Response::Configuration {
+        channels: Vec::new(),
+        username: String::new(),
+        worker_url: String::new(),
+        telegram_chat_id: String::new(),
+        secrets: BTreeMap::new(),
+        reload_channels: true,
+        reload_provider: false,
+        message: String::new(),
+    });
+    assert_eq!(ctrl.state.expanded_channel_index, None);
+
+    // Muted channels must suppress desktop start, finish (even if muted mid-recording), and error alerts.
+    ctrl.state.notify_record_start = true;
+    ctrl.state.notify_record_finish = true;
+    ctrl.state.notify_warning = true;
+    let generation = ctrl.live_model.generation();
+    let send_live = |ctrl: &mut AppController, channels: Vec<ChannelRuntimeStatus>| {
+        ctrl.apply_response_for_test(Response::Live {
+            generation: Some(generation),
+            status: NativeWatcherStatus {
+                running: true,
+                engine: "test",
+                channel_count: channels.len(),
+                channels,
+                ..Default::default()
+            },
+            refresh_thumbnails: false,
+            message: None,
+            poll: false,
+        });
+    };
+
+    // Baseline tick (initial snapshot does not emit alerts).
+    send_live(
+        &mut ctrl,
+        vec![
+            ChannelRuntimeStatus {
+                platform: PlatformId::Soop,
+                account: "muted".into(),
+                name: "무음채널".into(),
+                status: "OFFLINE".into(),
+                mute_notifications: true,
+                ..Default::default()
+            },
+            ChannelRuntimeStatus {
+                platform: PlatformId::Soop,
+                account: "loud".into(),
+                name: "알림채널".into(),
+                status: "OFFLINE".into(),
+                mute_notifications: false,
+                ..Default::default()
+            },
+        ],
+    );
+    let _ = ctrl.take_desktop_signals();
+
+    // Both start recording: only unmuted channel triggers start TrayAlert.
+    send_live(
+        &mut ctrl,
+        vec![
+            ChannelRuntimeStatus {
+                platform: PlatformId::Soop,
+                account: "muted".into(),
+                name: "무음채널".into(),
+                status: "RECORDING".into(),
+                bno: Some("100".into()),
+                mute_notifications: true,
+                ..Default::default()
+            },
+            ChannelRuntimeStatus {
+                platform: PlatformId::Soop,
+                account: "loud".into(),
+                name: "알림채널".into(),
+                status: "RECORDING".into(),
+                bno: Some("200".into()),
+                mute_notifications: false,
+                ..Default::default()
+            },
+        ],
+    );
+    let start_alerts: Vec<String> = ctrl
+        .take_desktop_signals()
+        .into_iter()
+        .filter_map(|sig| match sig {
+            DesktopSignal::TrayAlert { body, .. } => Some(body),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(start_alerts.len(), 1);
+    assert!(start_alerts[0].contains("알림채널"));
+    assert!(!start_alerts[0].contains("무음채널"));
+
+    // Muted finishes + enters error later; loud becomes muted at finish tick -> zero alerts.
+    send_live(
+        &mut ctrl,
+        vec![
+            ChannelRuntimeStatus {
+                platform: PlatformId::Soop,
+                account: "muted".into(),
+                name: "무음채널".into(),
+                status: "ERROR".into(),
+                mute_notifications: true,
+                ..Default::default()
+            },
+            ChannelRuntimeStatus {
+                platform: PlatformId::Soop,
+                account: "loud".into(),
+                name: "알림채널".into(),
+                status: "OFFLINE".into(),
+                mute_notifications: true,
+                ..Default::default()
+            },
+        ],
+    );
+    let muted_alerts: Vec<_> = ctrl
+        .take_desktop_signals()
+        .into_iter()
+        .filter(|sig| matches!(sig, DesktopSignal::TrayAlert { .. }))
+        .collect();
+    assert!(muted_alerts.is_empty());
+}
