@@ -83,7 +83,9 @@ pub fn parse_channels_json_bytes(bytes: &[u8]) -> Result<Vec<Channel>> {
         bail!("한 번에 가져올 수 있는 채널 수({MAX_IMPORT_CHANNELS}개)를 초과했습니다.");
     }
     let normalized: Vec<Channel> = channels.into_iter().map(normalize_channel_fields).collect();
-    validate_channels(&normalized)?;
+    for channel in &normalized {
+        validate_channel_fields(channel)?;
+    }
     Ok(normalized)
 }
 
@@ -269,56 +271,60 @@ pub fn validate_secret_updates(updates: &BTreeMap<String, String>) -> Result<()>
     Ok(())
 }
 
+fn validate_channel_fields(channel: &Channel) -> Result<()> {
+    validate_single_line(&channel.name, 200, "channel name")?;
+    validate_single_line(&channel.account, 200, "channel account")?;
+    validate_single_line(&channel.outdir, 2048, "channel output directory")?;
+    validate_single_line(&channel.quality_override, 64, "channel quality override")?;
+    validate_single_line(&channel.remux_override, 16, "channel remux override")?;
+    validate_single_line(&channel.notes, 200, "channel notes")?;
+    if channel.name.trim().is_empty() {
+        bail!("channel name cannot be empty");
+    }
+    if channel.account.trim().is_empty() {
+        bail!("channel account cannot be empty");
+    }
+    provider(channel.platform)
+        .validate_account(channel.account.trim())
+        .with_context(|| {
+            format!(
+                "invalid {} channel account: {}",
+                channel.platform,
+                channel.account.trim()
+            )
+        })?;
+    let quality = channel.quality_override.trim();
+    if !quality.is_empty() && (quality.starts_with('-') || quality.chars().any(char::is_whitespace))
+    {
+        bail!("channel quality override must not start with '-' or contain whitespace");
+    }
+    if !matches!(
+        channel.remux_override.trim().to_ascii_uppercase().as_str(),
+        "" | "OFF" | "MP4" | "MKV"
+    ) {
+        bail!("channel remux override must be empty, OFF, MP4 or MKV");
+    }
+    for (label, value) in [
+        ("channel name", channel.name.as_str()),
+        ("channel account", channel.account.as_str()),
+        ("channel output directory", channel.outdir.as_str()),
+        (
+            "channel quality override",
+            channel.quality_override.as_str(),
+        ),
+        ("channel notes", channel.notes.as_str()),
+    ] {
+        if value.contains('|') {
+            bail!("{label} cannot contain '|'");
+        }
+    }
+    Ok(())
+}
+
 pub fn validate_channels(channels: &[Channel]) -> Result<()> {
     let mut identities = HashSet::new();
     for channel in channels {
-        validate_single_line(&channel.name, 200, "channel name")?;
-        validate_single_line(&channel.account, 200, "channel account")?;
-        validate_single_line(&channel.outdir, 2048, "channel output directory")?;
-        validate_single_line(&channel.quality_override, 64, "channel quality override")?;
-        validate_single_line(&channel.remux_override, 16, "channel remux override")?;
-        validate_single_line(&channel.notes, 200, "channel notes")?;
-        if channel.name.trim().is_empty() {
-            bail!("channel name cannot be empty");
-        }
-        if channel.account.trim().is_empty() {
-            bail!("channel account cannot be empty");
-        }
-        provider(channel.platform)
-            .validate_account(channel.account.trim())
-            .with_context(|| {
-                format!(
-                    "invalid {} channel account: {}",
-                    channel.platform,
-                    channel.account.trim()
-                )
-            })?;
-        let quality = channel.quality_override.trim();
-        if !quality.is_empty()
-            && (quality.starts_with('-') || quality.chars().any(char::is_whitespace))
-        {
-            bail!("channel quality override must not start with '-' or contain whitespace");
-        }
-        if !matches!(
-            channel.remux_override.trim().to_ascii_uppercase().as_str(),
-            "" | "OFF" | "MP4" | "MKV"
-        ) {
-            bail!("channel remux override must be empty, OFF, MP4 or MKV");
-        }
-        for (label, value) in [
-            ("channel name", channel.name.as_str()),
-            ("channel account", channel.account.as_str()),
-            ("channel output directory", channel.outdir.as_str()),
-            (
-                "channel quality override",
-                channel.quality_override.as_str(),
-            ),
-            ("channel notes", channel.notes.as_str()),
-        ] {
-            if value.contains('|') {
-                bail!("{label} cannot contain '|'");
-            }
-        }
+        validate_channel_fields(channel)?;
         let identity = (
             channel.platform,
             channel.account.trim().to_ascii_lowercase(),
@@ -539,12 +545,20 @@ mod tests {
         assert_eq!(merged[1].account, "beta_kick");
         assert!(merged[1].mute_notifications);
 
-        // Bare JSON array with UTF-8 BOM is also accepted.
+        // Bare JSON array with UTF-8 BOM and intra-file case-only duplicate is accepted and deduplicated on merge.
         let mut bom_json = vec![0xEF, 0xBB, 0xBF];
-        bom_json.extend_from_slice(br#"[{"platform":"KICK","account":"bare1","name":"Bare"}]"#);
+        bom_json.extend_from_slice(
+            br#"[{"platform":"KICK","account":"bare1","name":"Bare"},{"platform":"KICK","account":"BARE1","name":"Bare Dup"},{"platform":"KICK","account":"bare2","name":"Bare 2"}]"#,
+        );
         let bare = parse_channels_json_bytes(&bom_json).unwrap();
-        assert_eq!(bare.len(), 1);
+        assert_eq!(bare.len(), 3);
         assert!(bare[0].enabled);
+        let (deduped, dedup_outcome) = merge_imported_channels(&existing, bare).unwrap();
+        assert_eq!(dedup_outcome.added, 2);
+        assert_eq!(dedup_outcome.skipped_duplicates, 1);
+        assert_eq!(dedup_outcome.total, 3);
+        assert_eq!(deduped[1].account, "bare1");
+        assert_eq!(deduped[2].account, "bare2");
     }
 
     #[test]
