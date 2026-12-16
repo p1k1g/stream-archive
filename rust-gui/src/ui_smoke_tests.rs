@@ -1406,3 +1406,79 @@ fn channel_overrides_io_guards_and_muted_live_alerts_work_cleanly() {
         .collect();
     assert!(muted_alerts.is_empty());
 }
+
+#[test]
+fn queue_pause_reorder_and_auto_retry_controls_dispatch_and_render_cleanly() {
+    use crate::core_worker::Response;
+    use stream_archive_server::model::QueueMoveDirection;
+
+    let (mut ctrl, rx) = AppController::new_disconnected_for_test();
+    ctrl.state.queue_busy = false;
+    let _ = rx.try_iter().count();
+
+    // Pause toggle dispatches Request::QueueSetPaused(true), blocked while busy.
+    ctrl.queue_toggle_pause();
+    assert!(ctrl.state.queue_busy);
+    assert!(matches!(rx.try_recv(), Ok(Request::QueueSetPaused(true))));
+    ctrl.queue_toggle_pause();
+    assert!(rx.try_recv().is_err());
+
+    // Applying paused snapshot with 2 queued items (one waiting on auto-retry backoff).
+    ctrl.apply_response_for_test(Response::Queue {
+        snapshot: VodQueueSnapshot {
+            active_id: None,
+            queued_count: 2,
+            paused: true,
+            items: vec![
+                VodQueueItem {
+                    id: "q-first".into(),
+                    platform: PlatformId::Soop,
+                    state: "QUEUED".into(),
+                    title: "첫 번째".into(),
+                    sort_order: 1,
+                    ..Default::default()
+                },
+                VodQueueItem {
+                    id: "q-second".into(),
+                    platform: PlatformId::Chzzk,
+                    state: "QUEUED".into(),
+                    title: "두 번째".into(),
+                    sort_order: 2,
+                    auto_retries: 1,
+                    next_retry_at: Some("2099-01-01T00:00:00Z".into()),
+                    ..Default::default()
+                },
+            ],
+        },
+        message: None,
+        poll: false,
+    });
+    assert!(!ctrl.state.queue_busy);
+    assert!(ctrl.state.queue_paused);
+    assert_eq!(ctrl.state.queue_rows.len(), 2);
+    assert_eq!(ctrl.state.queue_rows[0].queue_position, Some(1));
+    assert!(!ctrl.state.queue_rows[0].can_move_up);
+    assert!(ctrl.state.queue_rows[0].can_move_down);
+    assert_eq!(ctrl.state.queue_rows[1].queue_position, Some(2));
+    assert!(ctrl.state.queue_rows[1].can_move_up);
+    assert!(!ctrl.state.queue_rows[1].can_move_down);
+    assert!(ctrl.state.queue_rows[1].waiting_auto_retry);
+    assert!(ctrl.state.queue_rows[1].can_retry);
+
+    // Reordering second item to Top dispatches Request::QueueReorder.
+    ctrl.queue_reorder("q-second".into(), QueueMoveDirection::Top);
+    assert!(ctrl.state.queue_busy);
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(Request::QueueReorder {
+            ref id,
+            direction: QueueMoveDirection::Top
+        }) if id == "q-second"
+    ));
+
+    // Resume toggle dispatches Request::QueueSetPaused(false).
+    ctrl.state.queue_busy = false;
+    ctrl.queue_toggle_pause();
+    assert!(ctrl.state.queue_busy);
+    assert!(matches!(rx.try_recv(), Ok(Request::QueueSetPaused(false))));
+}

@@ -876,6 +876,9 @@ fn print_queue(snapshot: &VodQueueSnapshot, json_mode: bool) -> Result<()> {
         println!("VOD queue");
         println!("active : {}", snapshot.active_id.as_deref().unwrap_or("-"));
         println!("queued : {}", snapshot.queued_count);
+        if snapshot.paused {
+            println!("paused : true");
+        }
         for item in &snapshot.items {
             println!(
                 "{} {:<10} {:>6.1}% {}",

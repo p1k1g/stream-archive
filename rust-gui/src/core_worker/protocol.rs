@@ -7,8 +7,8 @@ use stream_archive_server::{
     environment_settings::{EnvironmentSetting, SettingKind},
     history_service::{HistoryEntryKind, HistoryFilter},
     model::{
-        Channel, HistoryResponse, NativeWatcherStatus, VodDownloadRequest, VodJobStatus,
-        VodQueueSnapshot,
+        Channel, HistoryResponse, NativeWatcherStatus, QueueMoveDirection, VodDownloadRequest,
+        VodJobStatus, VodQueueSnapshot,
     },
     storage_service::StorageSnapshot,
     support::platform::PlatformId,
@@ -105,6 +105,11 @@ pub enum Request {
     },
     QueueClearCompleted,
     QueueRetryFailed,
+    QueueSetPaused(bool),
+    QueueReorder {
+        id: String,
+        direction: QueueMoveDirection,
+    },
     HistoryLoad {
         filter: HistoryFilter,
         view: String,

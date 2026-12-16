@@ -269,6 +269,7 @@ pub struct VodJobStatus {
     pub message: String,
     pub current_part: usize,
     pub part_count: usize,
+    pub published_parts: usize,
     pub percent: f64,
     pub output_file: Option<String>,
     pub started_at: Option<String>,
@@ -286,6 +287,7 @@ impl Default for VodJobStatus {
             message: String::new(),
             current_part: 0,
             part_count: 0,
+            published_parts: 0,
             percent: 0.0,
             output_file: None,
             started_at: None,
@@ -293,6 +295,14 @@ impl Default for VodJobStatus {
             analysis: None,
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QueueMoveDirection {
+    Top,
+    Up,
+    Down,
 }
 
 #[derive(Debug, Clone, Serialize, Default)]
@@ -314,12 +324,16 @@ pub struct VodQueueItem {
     pub started_at: Option<String>,
     pub finished_at: Option<String>,
     pub updated_at: String,
+    pub sort_order: i64,
+    pub auto_retries: u32,
+    pub next_retry_at: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Default)]
 pub struct VodQueueSnapshot {
     pub active_id: Option<String>,
     pub queued_count: usize,
+    pub paused: bool,
     pub items: Vec<VodQueueItem>,
 }
 

@@ -398,6 +398,10 @@ pub(super) fn handle_request(
         Request::QueueAction { id, action } => handle_queue_action(core, runtime, id, action),
         Request::QueueClearCompleted => handle_queue_clear_completed(core, runtime),
         Request::QueueRetryFailed => handle_queue_retry_failed(core, runtime),
+        Request::QueueSetPaused(paused) => handle_queue_set_paused(core, runtime, paused),
+        Request::QueueReorder { id, direction } => {
+            handle_queue_reorder(core, runtime, id, direction)
+        }
         Request::HistoryLoad { filter, view } => handle_history_load(core, filter, view),
         Request::HistoryDelete {
             kind,
@@ -841,6 +845,48 @@ fn handle_queue_retry_failed(
         },
         Err(error) => Response::QueueError {
             message: format!("실패 항목 일괄 재시도 실패: {error:#}"),
+            poll: false,
+        },
+    }
+}
+
+fn handle_queue_set_paused(
+    core: &StreamArchiveCore,
+    runtime: &tokio::runtime::Runtime,
+    paused: bool,
+) -> Response {
+    match runtime.block_on(core.set_queue_paused(paused)) {
+        Ok(snapshot) => Response::Queue {
+            snapshot,
+            message: Some(if paused {
+                "대기열을 일시정지했습니다. 현재 진행 중인 작업이 끝나면 다음 항목을 시작하지 않습니다."
+                    .into()
+            } else {
+                "대기열을 재개했습니다.".into()
+            }),
+            poll: false,
+        },
+        Err(error) => Response::QueueError {
+            message: format!("대기열 상태 변경 실패: {error:#}"),
+            poll: false,
+        },
+    }
+}
+
+fn handle_queue_reorder(
+    core: &StreamArchiveCore,
+    runtime: &tokio::runtime::Runtime,
+    id: String,
+    direction: stream_archive_server::model::QueueMoveDirection,
+) -> Response {
+    match runtime.block_on(core.reorder_queue_item(&id, direction)) {
+        Ok(snapshot) => Response::Queue {
+            snapshot,
+            message: Some("대기열 순서를 변경했습니다.".into()),
+            poll: false,
+        },
+        Err(error) => Response::QueueError {
+            message: format!("대기열 순서 변경 실패: {error:#}"),
             poll: false,
         },
     }
